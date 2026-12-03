@@ -247,6 +247,17 @@ class MemoryClient:
     def stats(self) -> dict[str, int]:
         return self._call("system.stats", {})
 
+    def model_status(self) -> dict[str, Any]:
+        """Read-only model bindings for the settings page.
+
+        Returns the versioned contract ``{"schema_version": 1, "models":
+        [...]}`` with one row per native Memory purpose (recall/embed,
+        summary/llm). The daemon answers from configuration only: this call
+        never contacts the Gateway, loads a model or runs inference, and the
+        rows carry no address, credential or memory content.
+        """
+        return self._call("system.model_status", {})
+
 
 class AsyncMemoryClient:
     """Async facade; blocking UDS work is isolated with asyncio.to_thread."""
@@ -320,3 +331,6 @@ class AsyncMemoryClient:
 
     async def stats(self) -> dict[str, int]:
         return await self._call("system.stats", {})
+
+    async def model_status(self) -> dict[str, Any]:
+        return await self._call("system.model_status", {})

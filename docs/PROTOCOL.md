@@ -65,7 +65,7 @@ Success and error envelopes:
 
 | Group | Methods |
 |---|---|
-| System | `system.hello`, `system.health`, `system.stats` |
+| System | `system.hello`, `system.health`, `system.stats`, `system.model_status` (read-only model bindings: configuration only, no Gateway call, no address/credential in the payload) |
 | Account | `account.status`; mutation methods return explicit adapter-unavailable errors |
 | Instruction | `instructions.put/list/revise` |
 | Session | `sessions.append_event/update_summary/get_context/get_recent_context/compact/summarize` |

@@ -8,13 +8,9 @@ if [ "$1" = configure ]; then
         python3 -c 'import bianbu_agent_sdk.memory' >/dev/null
     fi
 
-    # The MCP that talks to the daemon belongs to the Runtime plugin
-    # (bianbu.memory/mcps/memory/mcp.json, shipped by bianbu-agent-runtime).
-    # This package deliberately installs no per-user copy: the plugin entry and
-    # a hand-written manifest carry different ids and would both be loaded.
-    if [ -f /usr/share/bianbu-agent-runtime/plugins/bianbu.memory/mcps/memory/mcp.json ]; then
-        echo "bianbu-agent-memory: Runtime Memory Plugin ships this MCP; no per-user manifest is installed"
-    fi
+    # The Memory MCP belongs to the bianbu.memory plugin shipped by
+    # bianbu-agent-runtime. This package installs no per-user manifest and does
+    # not inspect the Runtime layout at all.
 
     # The public Memory package contains the SDK and command-line clients. Its
     # companion daemon must be enabled and started after this package is configured.

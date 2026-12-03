@@ -102,6 +102,8 @@ run it, jump to the next section.
 
 ## Build and install
 
+See [BUILDING.md](BUILDING.md) for native riscv64 build prerequisites (Rust 1.87+), installation side effects, and the scope of Gateway provisioning.
+
 ### Option 1: install from the Bianbu repository
 
 If the device already has the Bianbu software source configured:

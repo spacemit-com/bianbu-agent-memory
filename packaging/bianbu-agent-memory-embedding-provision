@@ -18,17 +18,21 @@ module serves its `bibit-embed` model from this same Embed domain:
   configuration, while ``merge_and_dedup_args`` gives ``extra_args``
   precedence, which is what makes Memory immune to that rewrite.
 
-Exit status: 0 when nothing needed doing - including "no Gateway on this
-device", which is not an error because Memory degrades to lexical search - and
-1 only on a real provisioning failure.
+Exit status: 0 on success, 1 on a non-retryable failure, 75 on a temporary
+failure, 76 on recoverable work after readiness (managed service only), and
+77 when the legacy CLI confirms that the Gateway unit is absent.
+Memory can still serve lexical search while the model is unavailable.
 """
 
 import argparse
+import http.client
 import json
 import math
+import subprocess
 import sys
 import time
 import urllib.error
+from urllib.parse import quote
 import urllib.request
 
 DEFAULT_MODEL = "qwen3-embedding-0.6b-q8_0"
@@ -48,6 +52,24 @@ DEFAULT_EXTRA_ARGS = [
 DEFAULT_GATEWAY = "http://127.0.0.1:18790"
 DEFAULT_GOLDEN = "/usr/share/bianbu-agent-memoryd/embedding_parity_golden.json"
 LOG_PREFIX = "[memory-embedding-provision]"
+GATEWAY_UNIT = "spacemit-ai-gateway.service"
+READY_TIMEOUT = 30.0
+PROBE_TIMEOUT = 3.0
+READY_INTERVAL = 1.0
+EXIT_RETRY = 75
+EXIT_RETRY_WORK = 76
+EXIT_SKIP = 77
+RETRYABLE_HTTP = {408, 429, 502, 503, 504}
+PRESENT = {"downloaded", "loading", "loaded"}
+MODEL_STATES = PRESENT | {"available", "downloading", "error"}
+MIN_COSINE = 0.999
+
+
+class ProvisionError(Exception):
+    def __init__(self, message, exit_code=1, *, connection_failed=False):
+        super().__init__(message)
+        self.exit_code = exit_code
+        self.connection_failed = connection_failed
 
 
 def log(message):
@@ -77,75 +99,165 @@ def call(method, url, payload=None, timeout=30.0):
             except ValueError:
                 return response.status, raw.decode("utf-8", "replace")
     except urllib.error.HTTPError as error:
-        raw = error.read().decode("utf-8", "replace")
+        with error:
+            try:
+                raw = error.read().decode("utf-8", "replace")
+            except (OSError, http.client.HTTPException):
+                return error.code, error.reason
         try:
-            raw = json.loads(raw).get("detail", raw)
+            body = json.loads(raw)
         except ValueError:
-            pass
-        return error.code, raw
-    except OSError as error:
+            body = raw
+        return error.code, body.get("detail", body) if isinstance(body, dict) else body
+    except (OSError, http.client.HTTPException) as error:
         return None, str(error)
 
 
+def valid_vector(vector, dims):
+    try:
+        return (isinstance(vector, list) and len(vector) == dims
+                and all(type(value) in (int, float) and math.isfinite(value) for value in vector)
+                and 0 < math.hypot(*vector) < math.inf)
+    except OverflowError:
+        return False
+
+
 def cosine(left, right):
-    dot = sum(a * b for a, b in zip(left, right))
-    norm_left = math.sqrt(sum(a * a for a in left))
-    norm_right = math.sqrt(sum(b * b for b in right))
-    if not norm_left or not norm_right:
-        return 0.0
-    return dot / (norm_left * norm_right)
+    norm_left = math.hypot(*left)
+    norm_right = math.hypot(*right)
+    return math.fsum((a / norm_left) * (b / norm_right) for a, b in zip(left, right))
 
 
-def model_entry(embed_url, model):
-    status, body = call("GET", "%s/models" % embed_url)
+def http_failure(action, status, body):
+    retry = status is None or status in RETRYABLE_HTTP
+    return ProvisionError(
+        f"{action} (HTTP {status}): {str(body)[:240]}",
+        EXIT_RETRY if retry else 1,
+        connection_failed=status is None,
+    )
+
+
+def model_entry(embed_url, model, timeout):
+    status, body = call("GET", f"{embed_url}/models", timeout=timeout)
     if status != 200:
-        return None, "cannot list models (HTTP %s): %s" % (status, body)
-    if not isinstance(body, list):
-        return None, "unexpected /models payload: %s" % (body,)
-    for entry in body or []:
-        if entry.get("id") == model:
-            return entry, None
-    return None, "model '%s' is not defined by this Gateway" % model
+        raise http_failure("cannot list Gateway models", status, body)
+    if not isinstance(body, list) or not all(isinstance(row, dict) for row in body):
+        raise ProvisionError("unexpected Gateway /models payload")
+    matches = [row for row in body if row.get("id") == model]
+    if len(matches) != 1:
+        raise ProvisionError(f"expected one Gateway model entry for {model}; got {len(matches)}")
+    entry = matches[0]
+    if entry.get("source_type") != "local_url" or entry.get("api_base_url"):
+        raise ProvisionError(f"Gateway must manage {model} as a local_url model")
+    state = entry.get("status")
+    if not isinstance(state, str) or state not in MODEL_STATES:
+        raise ProvisionError(f"unexpected Gateway model state for {model}: {state!r}")
+    return entry
+
+
+def gateway_unit_missing(timeout):
+    try:
+        result = subprocess.run(
+            ["systemctl", "--system", "show", "--property=LoadState", "--value", GATEWAY_UNIT],
+            capture_output=True, text=True, timeout=timeout, check=False,
+        )
+        return result.returncode == 0 and result.stdout.strip() == "not-found"
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def wait_for_model(embed_url, model, skip_if_missing):
+    deadline = time.monotonic() + READY_TIMEOUT
+    last_error = None
+    checked_unit = False
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            return model_entry(embed_url, model, min(PROBE_TIMEOUT, remaining))
+        except ProvisionError as error:
+            if error.exit_code != EXIT_RETRY:
+                raise
+            last_error = error
+        # Check only after a failed connection so a healthy default endpoint
+        # works even when its server is managed outside the system unit.
+        if skip_if_missing and not checked_unit and last_error.connection_failed:
+            checked_unit = True
+            remaining = deadline - time.monotonic()
+            if remaining > 0 and gateway_unit_missing(min(PROBE_TIMEOUT, remaining)):
+                raise ProvisionError("skipped: Gateway system unit is not installed", EXIT_SKIP)
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(READY_INTERVAL, remaining))
+    raise ProvisionError(f"Gateway readiness timed out after {READY_TIMEOUT:g}s: {last_error}", EXIT_RETRY)
 
 
 def ensure_downloaded(embed_url, model, entry, timeout, interval):
-    state = entry.get("status")
-    if state in ("downloaded", "loading", "loaded"):
-        log("model %s already present (status=%s)" % (model, state))
-        return True
-    if state != "downloading":
-        status, body = call("POST", "%s/models/%s/download" % (embed_url, model))
-        if status != 200:
-            log("cannot start download (HTTP %s): %s" % (status, body))
-            return False
-        log("download started for %s" % model)
-    else:
-        log("download already in progress for %s" % model)
+    state = entry["status"]
+    if state in PRESENT:
+        log(f"model {model} already present (status={state})")
+        return state
 
+    url = f"{embed_url}/models/{quote(model, safe='')}/download"
     deadline = time.monotonic() + timeout
-    while True:
-        status, body = call("GET", "%s/models/%s/download" % (embed_url, model))
-        if status != 200 or not isinstance(body, dict):
-            log("cannot read download progress (HTTP %s): %s" % (status, body))
-            return False
-        state = body.get("status")
-        progress = body.get("progress") or 0.0
-        if state == "downloaded":
-            log("model %s downloaded" % model)
-            return True
+
+    def request(method):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ProvisionError(f"download timed out for {model} after {timeout:g}s", EXIT_RETRY)
+        return call(method, url, timeout=min(30.0, remaining))
+
+    def classify_progress(body):
+        state = body.get("status") if isinstance(body, dict) else None
+        if not isinstance(state, str) or state not in MODEL_STATES:
+            raise ProvisionError(f"unexpected download state for {model}: {state!r}")
         if state == "error":
-            log("gateway reported a download error for %s" % model)
-            return False
-        if time.monotonic() >= deadline:
-            log(
-                "download still %s (%.0f%%) after %ds; leaving it running"
-                % (state, progress * 100.0, timeout)
-            )
-            return False
-        time.sleep(interval)
+            code = EXIT_RETRY if body.get("retriable") is True else 1
+            raise ProvisionError(f"download failed for {model} ({body.get('error_code')}): "
+                                 f"{str(body.get('error_message'))[:240]}", code)
+        return state
+
+    # An error in the initial listing can be left by an earlier attempt.
+    # Allow an operator to rerun after fixing it; classify new errors below.
+    starting_from = None
+    if state != "downloading":
+        status, body = request("POST")
+        if status != 200:
+            # An in-flight worker (or another client winning the race) can
+            # reject POST. Join only when progress actually confirms it.
+            failure = http_failure(f"cannot start download for {model}", status, body)
+            check_status, progress = request("GET")
+            if check_status != 200:
+                raise failure
+            observed = progress.get("status") if isinstance(progress, dict) else None
+            if not isinstance(observed, str) or observed not in PRESENT | {"downloading"}:
+                raise failure
+            if observed in PRESENT:
+                return observed
+            log(f"joining existing download for {model}")
+        else:
+            log(f"download started for {model}")
+            # The worker may not mark the row downloading before the first GET.
+            starting_from = state
+    else:
+        log(f"download already in progress for {model}")
+    while True:
+        status, body = request("GET")
+        if status != 200:
+            raise http_failure(f"cannot read download progress for {model}", status, body)
+        # The first snapshot can still show the pre-POST available/error row.
+        if starting_from is None or not isinstance(body, dict) or body.get("status") != starting_from:
+            state = classify_progress(body)
+            if state in PRESENT:
+                log(f"model {model} present (status={state})")
+                return state
+            if state == "available":
+                raise ProvisionError(f"download for {model} stopped before completion", EXIT_RETRY)
+        starting_from = None
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(interval, remaining))
 
 
-def ensure_loaded(embed_url, model, extra_args, entry):
+def ensure_loaded(embed_url, model, extra_args, state):
     # Loading is idempotent in the Gateway: while the model's process is already
     # running, POST /models/load reports success without restarting it.  A
     # process started by the inference path is auto-loaded with the shared
@@ -153,7 +265,11 @@ def ensure_loaded(embed_url, model, extra_args, entry):
     # model has to be stopped first for this call to be the one that decides its
     # start-up arguments.  The unload names this model only, so the intent
     # module's bibit-embed entry is never touched.
-    if entry.get("status") == "loaded":
+    if state == "loading":
+        # A concurrent lazy load may use the shared arguments. Do not let
+        # Gateway join that load and report success for our pinned arguments.
+        raise ProvisionError(f"{model} is already loading; retrying before pinning its parameters", EXIT_RETRY)
+    if state == "loaded":
         status, body = call(
             "POST", "%s/models/unload" % embed_url, {"model": model}, timeout=120.0
         )
@@ -170,25 +286,30 @@ def ensure_loaded(embed_url, model, extra_args, entry):
         timeout=180.0,
     )
     if status != 200:
-        log("cannot load %s (HTTP %s): %s" % (status, body))
+        log(f"cannot load {model} (HTTP {status}): {str(body)[:240]}")
         return False
     log("model %s loaded with %s" % (model, " ".join(extra_args)))
     return True
 
 
-def verify(embed_url, model, dims, golden_path):
-    texts = ["probe"]
-    expected = None
-    if golden_path:
-        try:
-            with open(golden_path, "r", encoding="utf-8") as handle:
-                golden = json.load(handle)
-            texts = golden["texts"]
-            expected = golden["vectors"]
-            dims = golden.get("dims", dims)
-        except (OSError, ValueError, KeyError) as error:
-            log("ignoring unusable golden file %s: %s" % (golden_path, error))
+def read_golden(path, model, dims):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            golden = json.load(handle)
+        if not isinstance(golden, dict) or golden.get("model") != model or golden.get("dims") != dims:
+            raise ValueError("model or dimensions do not match")
+        texts, vectors = golden["texts"], golden["vectors"]
+        if (not isinstance(texts, list) or not texts or not all(isinstance(text, str) and text for text in texts)
+                or not isinstance(vectors, list) or len(vectors) != len(texts)
+                or not all(valid_vector(vector, dims) for vector in vectors)):
+            raise ValueError("invalid texts or vectors")
+        return texts, vectors
+    except (OSError, ValueError, KeyError) as error:
+        raise ProvisionError(f"cannot read embedding parity golden file {path}: {error}") from error
 
+
+def verify(embed_url, model, dims, golden):
+    texts, expected = golden
     status, body = call(
         "POST",
         "%s/embeddings" % embed_url,
@@ -206,12 +327,9 @@ def verify(embed_url, model, dims, golden_path):
     if len(vectors) != len(texts) or not vectors:
         log("embedding probe returned %d vectors for %d texts" % (len(vectors), len(texts)))
         return False
-    if len(vectors[0]) != dims:
-        log("dimension mismatch: got %d, expected %d" % (len(vectors[0]), dims))
+    if not all(valid_vector(vector, dims) for vector in vectors):
+        log(f"embedding probe returned an invalid {dims}-dimensional vector")
         return False
-    if expected is None:
-        log("model %s answers with %d dimensions" % (model, dims))
-        return True
 
     worst = (1.0, "")
     for text, got, want in zip(texts, vectors, expected):
@@ -219,7 +337,7 @@ def verify(embed_url, model, dims, golden_path):
         if score < worst[0]:
             worst = (score, text)
     log("parity: worst cosine %.6f over %d texts" % (worst[0], len(texts)))
-    if worst[0] < 0.999:
+    if worst[0] < MIN_COSINE:
         log(
             "parity gate failed on %r - the model is serving a different "
             "embedding space than the golden vectors were captured from" % worst[1]
@@ -230,7 +348,8 @@ def verify(embed_url, model, dims, golden_path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--gateway", default=DEFAULT_GATEWAY)
+    parser.add_argument("--gateway")
+    parser.add_argument("--managed", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--dims", type=int, default=1024)
     parser.add_argument("--extra-args", default=" ".join(DEFAULT_EXTRA_ARGS))
@@ -238,6 +357,7 @@ def main():
     parser.add_argument("--no-verify", action="store_true")
     parser.add_argument("--download-timeout", type=int, default=1800)
     parser.add_argument("--poll-interval", type=float, default=5.0)
+    parser.add_argument("--skip-if-gateway-unit-missing", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
         "--check",
         action="store_true",
@@ -245,41 +365,54 @@ def main():
     )
     args = parser.parse_args()
 
-    embed_url = args.gateway.rstrip("/") + "/v1/embed"
-    extra_args = [token for token in args.extra_args.split(" ") if token]
+    if args.dims <= 0 or args.download_timeout <= 0 or not math.isfinite(args.poll_interval) or args.poll_interval <= 0:
+        parser.error("dimensions, download timeout and poll interval must be positive and finite")
+    if args.managed and (args.no_verify or args.skip_if_gateway_unit_missing):
+        parser.error("the managed service must verify embedding parity and cannot skip")
+    if args.skip_if_gateway_unit_missing and args.no_verify:
+        parser.error("the packaged service must verify embedding parity")
+    embed_url = (DEFAULT_GATEWAY if args.gateway is None else args.gateway).rstrip("/") + "/v1/embed"
+    extra_args = args.extra_args.split()
 
-    status, body = call("GET", "%s/healthz" % embed_url, timeout=10.0)
-    if status is None:
-        log("no Gateway at %s (%s); semantic indexing stays off" % (args.gateway, body))
-        return 0
-    log("gateway embed domain: %s" % json.dumps(body))
+    ready = False
+    try:
+        if args.check:
+            entry = model_entry(embed_url, args.model, PROBE_TIMEOUT)
+            log(f"model {args.model} status={entry['status']}")
+            return 0
 
-    entry, problem = model_entry(embed_url, args.model)
-    if entry is None:
-        log("%s; semantic indexing stays off" % problem)
-        return 0
+        if args.managed:
+            # Readiness was checked by the timer. Handle the small race where
+            # the endpoint or model catalog disappears before our own lookup.
+            try:
+                entry = model_entry(embed_url, args.model, PROBE_TIMEOUT)
+            except ProvisionError as error:
+                raise ProvisionError(f"Gateway no longer ready: {error}", EXIT_RETRY) from error
+        else:
+            entry = wait_for_model(embed_url, args.model, args.skip_if_gateway_unit_missing and args.gateway is None)
+        ready = True
+        golden = None if args.no_verify else read_golden(args.golden, args.model, args.dims)
+        state = ensure_downloaded(embed_url, args.model, entry, args.download_timeout, args.poll_interval)
+        if not ensure_loaded(embed_url, args.model, extra_args, state):
+            return 1
+        if args.no_verify:
+            log("embedding parity verification explicitly disabled")
+            return 0
+        if not verify(embed_url, args.model, args.dims, golden):
+            return 1
+    except ProvisionError as error:
+        log(error)
+        if args.managed and ready and error.exit_code == EXIT_RETRY:
+            return EXIT_RETRY_WORK
+        return error.exit_code
 
-    if args.check:
-        log("model %s status=%s" % (args.model, entry.get("status")))
-        return 0
-
-    if not ensure_downloaded(
-        embed_url, args.model, entry, args.download_timeout, args.poll_interval
-    ):
-        return 1
-    if not ensure_loaded(embed_url, args.model, extra_args, entry):
-        return 1
-    if args.no_verify:
-        return 0
-    if not verify(embed_url, args.model, args.dims, args.golden):
-        return 1
-    # Name the artifact that was just verified, the way the intent package does
-    # at install time: one line with the path on disk, so "which GGUF is this
-    # Gateway serving" is answerable from the journal without a second query.
-    # The entry is re-read because a model downloaded during this very run only
-    # reports its local_path once the download has finished.
-    entry, _ = model_entry(embed_url, args.model)
-    path = (entry or {}).get("local_path")
+    # This final lookup only reports the path. The load and parity gate have
+    # already succeeded; failure to fetch this metadata must not reload Q8.
+    try:
+        path = model_entry(embed_url, args.model, PROBE_TIMEOUT).get("local_path")
+    except ProvisionError as error:
+        log(f"cannot report verified model path: {error}")
+        path = None
     if isinstance(path, str) and path:
         log("verified Gateway model at %s" % path)
     else:

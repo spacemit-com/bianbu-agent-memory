@@ -323,6 +323,33 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                           legacy.status == 200 and legacy.json().get("ok") is True,
                           f"status={legacy.status} body={legacy.body[:200]!r}")
 
+                    # ---- read-only model bindings over HTTP ----
+                    # Fixed two-row contract behind the existing privacy-read
+                    # capability. The summary row is unconfigured on a fresh
+                    # database, and no address or credential may travel.
+                    response = invoke(adapter_port, "system.model_status")
+                    body = response.json()
+                    result = (body.get("result") or {}) if isinstance(body, dict) else {}
+                    rows = {row.get("purpose"): row for row in result.get("models", [])}
+                    check("model-status-http",
+                          response.status == 200 and body.get("ok") is True
+                          and result.get("schema_version") == 1
+                          and set(rows) == {"recall", "summary"},
+                          f"status={response.status} result={result}")
+                    check("model-status-shipped-bindings",
+                          rows.get("recall", {}).get("domain") == "embed"
+                          and rows.get("recall", {}).get("provider") == "gateway"
+                          and isinstance(rows.get("recall", {}).get("model_id"), str)
+                          and rows.get("summary", {}).get("domain") == "llm"
+                          and rows.get("summary", {}).get("provider") == "unconfigured"
+                          and rows.get("summary", {}).get("enabled") is False,
+                          f"rows={rows}")
+                    leaked = response.body.decode(errors="replace")
+                    check("model-status-no-address-or-credential",
+                          "127.0.0.1" not in leaked and "http" not in leaked
+                          and "base_url" not in leaked,
+                          f"body={response.body[:400]!r}")
+
                     # ---- settings round-trip over HTTP ----
                     response = invoke(adapter_port, "privacy.settings.update", {"retention_days": 7})
                     updated = (response.json().get("result") or {})

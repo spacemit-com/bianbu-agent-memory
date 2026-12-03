@@ -1,0 +1,10 @@
+[Unit]
+Description=Wait for the Bianbu Agent Memory embedding model catalog entry
+
+[Timer]
+OnCalendar=*-*-* *:*:00,30
+AccuracySec=1s
+Unit=bianbu-agent-memory-embedding-probe.service
+
+[Install]
+WantedBy=timers.target

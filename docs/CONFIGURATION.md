@@ -106,10 +106,49 @@ memoryd 后返回 `MemoryDisabled`。
 }
 ```
 
-启用时必须提供可信的 `http://` `base_url` 和 `model`。鉴权模式只能是
-`none`、`bearer_env` 或 `api_key_env`；`credential_env` 只保存环境变量名，不能
-把 Token 写入 JSON。正式摘要模型失败时保留规则摘要和 L1 原始事件，并返回降级
-原因，不得把失败报告为成功。
+默认关闭（`enabled: false`，`base_url` 与 `model` 均为 `null`）。显式启用时有两种
+绑定方式：
+
+- **产品默认**：`enabled: true`，`base_url` 与 `model` 都留空。摘要走本机
+  spacemit-ai-gateway 的 LLM 域（`http://127.0.0.1:18790/v1/llm`，即原生路由
+  `/v1/llm/chat/completions`），模型为 `glm-edge-1.5b-chat-q4_0`——与 Intent 的默认
+  一致，也是 K3 实测事实保留最好的摘要模型。该缺省只存在于运行时解析，**不会写回**
+  配置文件，因此配置里仍能看出这台设备选的是产品默认。
+- **显式端点**：`base_url` 与 `model` 必须同时提供；只给其中一个是部分配置，会被
+  拒绝（`InvalidArgument`），不会去猜缺的那一半。
+
+显式写入的旧值或自定义 `base_url`/`model` 原样保留，不因本约定被改写或切换到其它
+模型 ID。鉴权模式只能是 `none`、`bearer_env` 或 `api_key_env`；`credential_env` 只
+保存环境变量名，不能把 Token 写入 JSON。新配置的 `max_latency_ms` 默认是 `45000`，
+已显式保存的值不变。自动摘要先保存规则摘要，完成事件写入后再由有界后台队列尝试
+模型摘要；模型失败或队列满时保留规则摘要和 L1 原始事件。显式同步摘要请求仍会
+等待模型结果，失败时返回降级原因。
+
+### 4.1 模型绑定状态：`system.model_status`
+
+设置页的“本地模型”面板通过 `service:memory` 调用这个只读 operation（SDK 为
+`client.model_status()`）。它经现有 `memory.privacy.read` 能力校验，只读产品配置：
+不联网、不加载模型、不推理，也不返回地址、凭据或记忆数据。
+
+```json
+{
+  "schema_version": 1,
+  "models": [
+    {"purpose": "recall", "domain": "embed", "model_id": "qwen3-embedding-0.6b-q8_0", "enabled": true, "provider": "gateway"},
+    {"purpose": "summary", "domain": "llm", "model_id": null, "enabled": false, "provider": "unconfigured"}
+  ]
+}
+```
+
+- 两行固定存在（`recall`/`embed` 与 `summary`/`llm`），未配置时 `model_id` 为 `null`。
+- `enabled` 与实际推理路径一致：产品总开关 `memory_enabled` 关闭时两个用途都报
+  `false`，因为检索与摘要都属于会被隐私开关拒绝的记忆数据操作。
+- `provider` 只看配置。与默认约定 `http://127.0.0.1:18790` **同地址且 API 路径正确**
+  （`/v1/embed`、`/v1/llm`，或同一进程的兼容根 `/v1`）才是 `gateway`；同名模型指向
+  其它地址、端口或错误路径仍是 `external`；缺少完整绑定是 `unconfigured`。
+- v1 只展示 memoryd 自己的两个原生用途。D+ sidecar 已有自己的 Gateway embedding
+  缺省（`BIANBU_MEMORY_DPLUS_EMBEDDER_*`），本接口不报告它，也不读取它的环境变量来
+  推断其实际状态。
 
 ## 5. 语义检索 Embedding 配置
 

@@ -10,10 +10,43 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::{mpsc, OnceLock};
 use std::time::Duration;
 use uuid::Uuid;
 
 const MAX_MODEL_RESPONSE_BYTES: usize = 1 * 1024 * 1024;
+const AUTO_SUMMARY_QUEUE_CAPACITY: usize = 8;
+
+struct AutoSummaryJob {
+    store: Store,
+    identity: MemoryIdentity,
+    request: RequestEnvelope,
+    session_id: String,
+    rules: Value,
+    model: crate::product::SummaryModelConfig,
+}
+
+fn enqueue_auto_summary(job: AutoSummaryJob) {
+    static QUEUE: OnceLock<Option<mpsc::SyncSender<AutoSummaryJob>>> = OnceLock::new();
+    let Some(sender) = QUEUE.get_or_init(|| {
+        let (sender, receiver) = mpsc::sync_channel::<AutoSummaryJob>(AUTO_SUMMARY_QUEUE_CAPACITY);
+        std::thread::Builder::new()
+            .name("memory-auto-summary".to_owned())
+            .spawn(move || {
+                while let Ok(job) = receiver.recv() {
+                    let _ = job.store.improve_summary(
+                        &job.identity, &job.request, &job.session_id, &job.rules, &job.model,
+                    );
+                }
+            })
+            .ok()
+            .map(|_| sender)
+    }) else {
+        return;
+    };
+    // If the model is busy, the committed rules summary is still usable.
+    let _ = sender.try_send(job);
+}
 
 #[derive(Deserialize)]
 struct AppendEvent {
@@ -394,7 +427,7 @@ impl Store {
             // The event transaction has already committed. Summary generation is
             // deliberately best-effort so a bad or unavailable producer can never
             // roll back or delete the authoritative L1 source messages.
-            let _ = self.summarize_session(identity, &summary_request);
+            let _ = self.summarize_session_inner(identity, &summary_request, true);
         }
         Ok(result)
     }
@@ -403,6 +436,15 @@ impl Store {
         &self,
         identity: &MemoryIdentity,
         request: &RequestEnvelope,
+    ) -> ServiceResult<Value> {
+        self.update_summary_inner(identity, request, None)
+    }
+
+    fn update_summary_inner(
+        &self,
+        identity: &MemoryIdentity,
+        request: &RequestEnvelope,
+        expected_hlc: Option<&str>,
     ) -> ServiceResult<Value> {
         let input: UpdateSummary = parse_params(request)?;
         validate_session_id(&input.session_id)?;
@@ -417,15 +459,20 @@ impl Store {
         }
         let summary_retention_days = self.product_config()?.summary_retention_days;
         self.with_write(identity, request, "sessions.update_summary", "session_summary", |tx, hlc, now, _, _| {
-            let current: Option<(i64, Vec<u8>, i64)> = tx
+            let current: Option<(i64, Vec<u8>, String)> = tx
                 .query_row(
-                    "SELECT revision,summary_payload,source_event_sequence FROM session_summaries
+                    "SELECT revision,summary_payload,hlc FROM session_summaries
                      WHERE account_id=?1 AND agent_id=?2 AND memory_space_id=?3 AND session_id=?4 AND is_current=1",
                     params![identity.account_id, identity.agent_id, identity.memory_space_id, input.session_id],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()
                 .map_err(db_error)?;
+            if let Some(expected_hlc) = expected_hlc {
+                if current.as_ref().map(|row| row.2.as_str()) != Some(expected_hlc) {
+                    return Err(ServiceError::conflict("the source summary changed"));
+                }
+            }
             let current_revision = current.as_ref().map(|row| row.0).unwrap_or(0);
             if current_revision != input.expected_revision {
                 return Err(ServiceError::conflict(format!(
@@ -1332,6 +1379,15 @@ impl Store {
         identity: &MemoryIdentity,
         request: &RequestEnvelope,
     ) -> ServiceResult<Value> {
+        self.summarize_session_inner(identity, request, false)
+    }
+
+    fn summarize_session_inner(
+        &self,
+        identity: &MemoryIdentity,
+        request: &RequestEnvelope,
+        defer_model: bool,
+    ) -> ServiceResult<Value> {
         let input: SummarizeSession = parse_params(request)?;
         validate_session_id(&input.session_id)?;
         if !(1..=50).contains(&input.interval_turns) || !(1..=50).contains(&input.keep_raw_turns) {
@@ -1484,7 +1540,7 @@ impl Store {
                 "session_id":input.session_id,"state":"summarized","completed_turns":completed_turn_count,
                 "revision":revision,"source_event_sequence":source_sequence,"summary":summary,
                 "producer":"memoryd.rules","source_events_preserved":true,
-                "raw_turns_retained":input.keep_raw_turns
+                "raw_turns_retained":input.keep_raw_turns,"hlc":hlc
             });
             if summary_trimmed {
                 outcome["degraded_reason"] = json!("summary_trimmed");
@@ -1494,43 +1550,82 @@ impl Store {
         // The rules summary is always committed first.  An enabled external
         // model may then improve it in a separate transaction; any timeout,
         // transport error or invalid response leaves the rules result intact.
-        if product_config.summary_model.enabled
-            && result.get("state").and_then(Value::as_str) == Some("summarized")
+        if !product_config.memory_enabled || !product_config.summary_model.enabled
+            || result.get("state").and_then(Value::as_str) != Some("summarized")
         {
-            if let Ok(model_summary) = request_model_summary(
-                &product_config.summary_model,
-                result.get("summary").unwrap_or(&Value::Null),
-            ) {
-                let mut update = request.clone();
-                update.method = "sessions.update_summary".to_owned();
-                update.request_id = Uuid::new_v4().to_string();
-                update.idempotency_key = Some(format!(
-                    "memoryd:model-summary:{}:{}",
-                    summary_session_id,
-                    result
-                        .get("revision")
-                        .and_then(Value::as_i64)
-                        .unwrap_or_default()
-                ));
-                update.params = json!({
-                    "session_id": summary_session_id,
-                    "patch": model_summary,
-                    "source_event_sequence": result["source_event_sequence"],
-                    "expected_revision": result["revision"],
-                    "sync_policy": "summary_only",
-                    "producer": "memoryd.model",
-                    "model_ref": product_config.summary_model.model
-                });
-                if let Ok(mut modeled) = self.update_summary(identity, &update) {
-                    modeled["degraded_reason"] = Value::Null;
-                    return Ok(modeled);
-                }
-            }
-            let mut degraded = result;
-            degraded["degraded_reason"] = json!("model_unavailable");
-            return Ok(degraded);
+            return Ok(result);
         }
-        Ok(result)
+        if defer_model {
+            enqueue_auto_summary(AutoSummaryJob {
+                store: self.clone(),
+                identity: identity.clone(),
+                request: request.clone(),
+                session_id: summary_session_id,
+                rules: result,
+                model: product_config.summary_model,
+            });
+            // The append caller needs only the committed event, not the refinement.
+            return Ok(Value::Null);
+        }
+        if let Ok(Some(modeled)) = self.improve_summary(
+            identity, request, &summary_session_id, &result, &product_config.summary_model,
+        ) {
+            return Ok(modeled);
+        }
+        let mut degraded = result;
+        degraded["degraded_reason"] = json!("model_unavailable");
+        Ok(degraded)
+    }
+
+    fn improve_summary(
+        &self,
+        identity: &MemoryIdentity,
+        request: &RequestEnvelope,
+        session_id: &str,
+        rules: &Value,
+        model: &crate::product::SummaryModelConfig,
+    ) -> ServiceResult<Option<Value>> {
+        let Some(source_hlc) = rules["hlc"].as_str() else { return Ok(None) };
+        let config = self.product_config()?;
+        if !config.memory_enabled || &config.summary_model != model {
+            return Ok(None);
+        }
+        let current_hlc: Option<String> = self.connection()?.query_row(
+            "SELECT hlc FROM session_summaries
+             WHERE account_id=?1 AND agent_id=?2 AND memory_space_id=?3 AND session_id=?4 AND is_current=1",
+            params![identity.account_id, identity.agent_id, identity.memory_space_id, session_id],
+            |row| row.get(0),
+        ).optional().map_err(db_error)?;
+        if current_hlc.as_deref() != Some(source_hlc) {
+            return Ok(None);
+        }
+        let Ok(patch) = request_model_summary(&config.summary_model, &rules["summary"]) else {
+            return Ok(None);
+        };
+        // Serialize the final policy check with settings changes. The model
+        // request itself never holds a settings or database lock.
+        let _config_guard = self.product_config_lock.lock().unwrap_or_else(|err| err.into_inner());
+        let latest = self.product_config()?;
+        if !latest.memory_enabled || latest.summary_model != config.summary_model {
+            return Ok(None);
+        }
+        let mut update = request.clone();
+        update.method = "sessions.update_summary".to_owned();
+        update.request_id = Uuid::new_v4().to_string();
+        update.idempotency_key = Some(format!("memoryd:model-summary:{session_id}:{source_hlc}"));
+        update.params = json!({
+            "session_id": session_id,
+            "patch": patch,
+            "source_event_sequence": rules["source_event_sequence"],
+            "expected_revision": rules["revision"],
+            "sync_policy": "summary_only",
+            "producer": "memoryd.model",
+            "model_ref": config.summary_model.resolved_binding().map(|(_, model)| model),
+        });
+        Ok(self.update_summary_inner(identity, &update, Some(source_hlc)).ok().map(|mut modeled| {
+            modeled["degraded_reason"] = Value::Null;
+            modeled
+        }))
     }
 
     pub(crate) fn prepare_checkpoint(
@@ -2273,9 +2368,11 @@ fn request_model_summary(
     config: &crate::product::SummaryModelConfig,
     rules: &Value,
 ) -> Result<Value, String> {
-    let base_url = config
-        .base_url
-        .as_deref()
+    // Explicit endpoint wins; an explicitly enabled summary with no endpoint
+    // resolves to the product-default Gateway LLM binding. A partial section
+    // resolves to None and degrades to the rules summary.
+    let (base_url, model) = config
+        .resolved_binding()
         .ok_or("summary model endpoint missing")?;
     if !base_url.starts_with("http://") {
         return Err("summary endpoints must use local/trusted http://".to_owned());
@@ -2295,7 +2392,7 @@ fn request_model_summary(
         serde_json::to_string(&model_source).map_err(|e| e.to_string())?
     );
     let body = json!({
-        "model": config.model.as_deref().unwrap_or("summary"),
+        "model": model,
         "temperature": 0,
         "max_tokens": config.max_output_tokens,
         "response_format": {"type":"json_object"},

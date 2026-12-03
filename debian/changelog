@@ -1,3 +1,33 @@
+bianbu-agent-memory (0.1.40) unstable; urgency=medium
+
+  * Wait for the Gateway Q8 catalog entry with a periodic readiness timer.
+  * Migrate old provisioning units and bound retries for model preparation.
+
+ -- Bianbu Agent Team <bianbu-agent@spacemit.com>  Tue, 01 Dec 2026 11:36:00 +0800
+
+bianbu-agent-memory (0.1.39) unstable; urgency=medium
+
+  * Stop probing the Runtime plugin layout from postinst. The Memory MCP is
+    owned by the bianbu.memory plugin shipped with bianbu-agent-runtime: this
+    package installs no per-user manifest, inspects no plugin path, and no
+    longer prints an MCP notice.
+
+ -- Bianbu Agent Team <bianbu-agent@spacemit.com>  Sat, 28 Nov 2026 16:10:00 +0800
+
+bianbu-agent-memory (0.1.37) unstable; urgency=medium
+
+  * Generate automatic model summaries off the write path and preserve
+    settings updates from older BiBit clients.
+
+ -- 邵明皓 <minghao.shao@spacemit.com>  Thu, 19 Nov 2026 02:21:11 +0800
+
+bianbu-agent-memory (0.1.36) unstable; urgency=medium
+
+  * Report effective Gateway model bindings for Memory recall and
+    optional summaries.
+
+ -- 邵明皓 <minghao.shao@spacemit.com>  Wed, 18 Nov 2026 23:51:43 +0800
+
 bianbu-agent-memory (0.1.19) unstable; urgency=medium
 
   * 安装期提示对齐 bibit-intent：装 `bianbu-agent-memoryd` 时打印模型初始化在

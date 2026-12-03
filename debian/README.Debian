@@ -23,22 +23,40 @@ Embedding model (spacemit-ai-gateway)
 Semantic indexing no longer runs an inference process owned by this package.
 memoryd consumes the Embed domain of the spacemit-ai-gateway on
 127.0.0.1:18790, which owns the embedding model's download, load and inference
-lifecycle. This package therefore ships no model downloader and no
-llama-server unit; it only enables the one-shot
-bianbu-agent-memory-embedding-provision.service, which makes the
-Qwen3-Embedding-0.6B Q8_0 preset available.
+lifecycle. This package ships no model downloader and no llama-server unit; it
+only enables bianbu-agent-memory-embedding-provision.service, which makes the
+Qwen3-Embedding-0.6B Q8_0 preset available and loads it with pinned start-up
+arguments.
 
-The provisioner is harmless on a device without the gateway: it logs and exits
-successfully, and memoryd keeps its FTS5 fallback, so an absent gateway or
-model costs nothing. Because the gateway's embed.backend and
-embed.default_args are shared with the Agent OS intent module, the model is
-loaded with pinned start-up arguments instead of those defaults; see
-GATEWAY_EMBEDDING_INTEGRATION.md for the reasoning and the evidence. Since
-0.1.9 semantic indexing is enabled by default (daemon configs without an
-embedding section activate it on upgrade); the settings-page toggle turns it
-off, and AGENT_MEMORY_EMBEDDING_DISABLED=1 in the daemon environment suppresses
-only the out-of-the-box default. Manual provisioning:
-systemctl restart bianbu-agent-memory-embedding-provision.service.
+That unit is Type=exec and is enabled and started by the debhelper systemd
+snippets in the postinst (enable + daemon-reload + start on first install,
+restart on upgrade), so dpkg never waits for the ~640 MiB download or the model
+load. The start honours an administrator's `systemctl disable` across upgrades;
+a `systemctl mask` is lifted at configure time, as usual for Debian packages.
+
+Its exit status is the contract: 0 = ready (downloaded, pinned arguments, golden
+check passed); 1 = permanent failure (model id/state mismatch, load failed,
+golden failed), not retried; 75 = temporary failure (Gateway not ready within
+30 s, transient HTTP error, 30 min download budget), retried after 60 s up to
+three starts per three hours, then start-limit-hit; 77 = no
+spacemit-ai-gateway.service on this device, counted as success because recall
+stays lexical.
+
+Inspect with
+`systemctl show -p ExecMainStatus bianbu-agent-memory-embedding-provision.service`
+and `journalctl -u ...`; re-run with `systemctl restart` (a plain `start` is a
+no-op on active (exited)), after `systemctl reset-failed` if start-limit-hit was
+reached. `--check` only reports the Gateway-side state (exit 0 = the Gateway
+answered, not that the model is ready). Full failure classification and recovery
+steps: GATEWAY_EMBEDDING_INTEGRATION.md section 11.4.
+
+Because the gateway's embed.backend and embed.default_args are shared with the
+Agent OS intent module, the model is loaded with pinned start-up arguments
+instead of those defaults; see GATEWAY_EMBEDDING_INTEGRATION.md for the reasoning
+and the evidence. Since 0.1.9 semantic indexing is enabled by default (daemon
+configs without an embedding section activate it on upgrade); the settings-page
+toggle turns it off, and AGENT_MEMORY_EMBEDDING_DISABLED=1 in the daemon
+environment suppresses only the out-of-the-box default.
 
 Upgrading from a version that ran its own inference server leaves
 /var/lib/bianbu-agent-memory/models/ and /etc/bianbu-agent-memory/embedding.env

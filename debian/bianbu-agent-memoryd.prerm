@@ -1,6 +1,11 @@
 #!/bin/sh
 set -e
 
+if [ "$1" = remove ]; then
+    # Stop the scheduler and any already queued probe before its worker.
+    deb-systemd-invoke stop bianbu-agent-memory-embedding-probe.timer bianbu-agent-memory-embedding-probe.service >/dev/null 2>&1 || true
+    deb-systemd-invoke stop bianbu-agent-memory-embedding-provision.service >/dev/null 2>&1 || true
+fi
 if [ "$1" = remove ] || [ "$1" = upgrade ]; then
     deb-systemd-invoke stop bianbu-agent-memoryd.service >/dev/null 2>&1 || true
     # There is no Memory-owned inference process left to stop: the embedding

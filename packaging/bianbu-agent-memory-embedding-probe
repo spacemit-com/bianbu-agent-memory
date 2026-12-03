@@ -1,0 +1,133 @@
+#!/usr/bin/python3
+"""Poll Gateway readiness and schedule (never perform) Q8 provisioning."""
+
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+
+PROVISION = "bianbu-agent-memory-embedding-provision.service"
+PROBE_TIMER = "bianbu-agent-memory-embedding-probe.timer"
+PROVISIONER = "/usr/libexec/bianbu-agent-memory-embedding-provision"
+STATE = Path("/run/bianbu-agent-memory-embedding-probe/retries")
+BACKOFF_US = 300_000_000
+MAX_RETRIES = 3
+PROPERTIES = ("ActiveState", "SubState", "Result", "ExecMainCode", "ExecMainStatus",
+              "ExecMainExitTimestampMonotonic")
+
+
+class RetryExhausted(Exception):
+    pass
+
+
+def log(message):
+    print(f"[memory-embedding-probe] {message}", flush=True)
+
+
+def systemctl(*args):
+    return subprocess.run(["systemctl", "--system", *args], text=True,
+                          stdout=subprocess.PIPE, timeout=5, check=True).stdout
+
+
+def unit_state():
+    return dict(line.split("=", 1) for line in
+                systemctl("show", *(f"--property={p}" for p in PROPERTIES), PROVISION).splitlines()
+                if "=" in line)
+
+
+def gateway_ready():
+    # Parse the HTTP response with the same model contract and restricted UID
+    # as provisioning. This process cannot mutate Gateway state.
+    try:
+        result = subprocess.run([PROVISIONER, "--check"], user="bianbu-memory", group="bianbu-agent",
+                                extra_groups=[], stdout=subprocess.DEVNULL, timeout=5, check=False)
+    except subprocess.TimeoutExpired:
+        return False
+    return result.returncode == 0
+
+
+def start_provision():
+    systemctl("start", "--no-block", PROVISION)
+
+
+def stop_timer():
+    systemctl("stop", "--no-block", PROBE_TIMER)
+
+
+def read_retry_state():
+    try:
+        count, exit_us = STATE.read_text(encoding="ascii").split()
+        return int(count), int(exit_us)
+    except FileNotFoundError:
+        return 0, 0
+
+
+def retry_ready(state):
+    count, queued_for_us = read_retry_state()
+    exit_us = int(state["ExecMainExitTimestampMonotonic"])
+    if exit_us <= 0 or exit_us == queued_for_us:
+        return False  # systemd has not observed a new failed execution
+    if count >= MAX_RETRIES:
+        raise RetryExhausted
+    return time.monotonic_ns() // 1000 - exit_us >= BACKOFF_US
+
+
+def note_retry(state):
+    count, _ = read_retry_state()
+    count += 1
+    exit_us = int(state["ExecMainExitTimestampMonotonic"])
+    tmp = STATE.with_suffix(".new")
+    tmp.write_text(f"{count} {exit_us}\n", encoding="ascii")
+    tmp.replace(STATE)
+    log(f"queued recoverable provisioning retry {count}/{MAX_RETRIES}")
+
+
+def tick():
+    state = unit_state()
+    active = state["ActiveState"]
+    sub = state["SubState"]
+    result = state["Result"]
+    status = state["ExecMainStatus"]
+    if active == "active" and sub == "exited" and result == "success" and status == "0":
+        log("Q8 provisioning and parity verification succeeded; stopping readiness timer")
+        stop_timer()
+        return
+    if active not in {"inactive", "failed"}:
+        return  # already queued, running, reloading or stopping
+    retry = False
+    if active == "failed":
+        # CLD_EXITED is 1. Never interpret a signal or a systemd timeout as
+        # the provisioner's exit status, even if the numeric code matches.
+        if result != "exit-code" or state["ExecMainCode"] != "1" or status not in {"75", "76"}:
+            log(f"provisioning requires operator attention (result={result}, status={status}); stopping timer")
+            stop_timer()
+            return
+        if status == "76":
+            try:
+                if not retry_ready(state):
+                    return
+            except RetryExhausted:
+                log("provisioning exhausted its recoverable retries; stopping timer")
+                stop_timer()
+                return
+            retry = True
+    if gateway_ready():
+        start_provision()
+        if retry:
+            note_retry(state)
+        else:
+            log("Gateway model listing contains Q8; queued provisioning")
+
+
+def main():
+    try:
+        tick()
+        return 0
+    except (OSError, KeyError, ValueError, subprocess.SubprocessError) as error:
+        log(f"cannot schedule provisioning: {error}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

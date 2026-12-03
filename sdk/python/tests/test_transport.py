@@ -27,7 +27,12 @@ IDENTITY = {
 }
 
 
-def _serve(socket_path: Path, advertised_limit: int, blob: str) -> threading.Thread:
+def _serve(
+    socket_path: Path,
+    advertised_limit: int,
+    blob: str,
+    methods: list[str] | None = None,
+) -> threading.Thread:
     """Minimal newline-framed daemon: answers system.hello, then one call."""
 
     def reply(conn: socket.socket, request: dict[str, object], result: dict[str, object]) -> None:
@@ -64,6 +69,8 @@ def _serve(socket_path: Path, advertised_limit: int, blob: str) -> threading.Thr
                             },
                         )
                     else:
+                        if methods is not None:
+                            methods.append(request["method"])
                         reply(conn, request, {"blob": blob})
             except OSError:
                 pass
@@ -105,3 +112,16 @@ def test_adopts_the_advertised_frame_limit_of_older_daemons(tmp_path: Path) -> N
             raise AssertionError("expected the advertised limit to reject the frame")
     finally:
         client.close()
+
+
+def test_model_status_uses_the_read_only_system_method(tmp_path: Path) -> None:
+    socket_path = tmp_path / "memoryd.sock"
+    methods: list[str] = []
+    _serve(socket_path, advertised_limit=4 * 1024 * 1024, blob="ok", methods=methods)
+
+    with MemoryClient.connect(socket_path, timeout=5.0) as client:
+        # The SDK forwards the daemon contract unchanged; the daemon owns its
+        # shape and the settings page validates it.
+        assert client.model_status() == {"blob": "ok"}
+
+    assert methods == ["system.model_status"]

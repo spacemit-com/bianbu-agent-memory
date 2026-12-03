@@ -118,6 +118,7 @@ daemon。普通 shell 直接连接生产 socket 会返回
 | `client.long_term.search_headers(...)` | `long_term.search_headers` | 检索长期记忆索引（语义检索启用时为词法+向量 RRF 融合排序） |
 | `client.long_term.get_many(...)` | `long_term.get_many` | 读取权威记忆 |
 | `client.privacy.settings()` | `privacy.settings.get` | 读取配置 |
+| `client.model_status()` | `system.model_status` | 读取检索/摘要的模型绑定（只读，不联网、不推理） |
 | `client.privacy.update_settings(...)` | `privacy.settings.update` | 部分更新配置 |
 | `client.privacy.export_data(...)` | `privacy.export_data` | 导出数据 |
 | `client.privacy.import_data(...)` | `privacy.import_data` | 从导出文档恢复数据（需确认） |
@@ -171,6 +172,7 @@ BiBit 的“设置 > 记忆”页面通过宿主能力 `service:memory` 调用�
 - `privacy.settings.get` / `privacy.settings.update`
 - `privacy.clear_history` / `privacy.clear_all`
 - `privacy.export_data` / `privacy.import_data`
+- `system.model_status`（只读模型绑定，供“本地模型”面板展示；不返回地址/凭据）
 
 页面只负责 UI；可信身份由宿主注入，Adapter 再把请求转给 memoryd。删除、导出和
 导入类 operation 的确认令牌由 Runtime/Security 或可信 Adapter 注入，页面弹窗不承担

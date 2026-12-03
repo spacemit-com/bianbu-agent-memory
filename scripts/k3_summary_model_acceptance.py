@@ -22,6 +22,8 @@ from urllib.request import Request, urlopen
 from bianbu_agent_sdk.memory import MemoryClient
 
 
+DEFAULT_GATEWAY_URL = "http://127.0.0.1:18790/v1/llm"
+DEFAULT_GATEWAY_MODEL = "glm-edge-1.5b-chat-q4_0"
 ACCOUNT_ID = "bianbu"
 AGENT_ID = "com.bianbu.memory.summary.acceptance"
 AGENT_NAME = "summary-acceptance"
@@ -141,11 +143,12 @@ def check(condition: bool, message: str) -> None:
 def run(args: argparse.Namespace) -> dict[str, Any]:
     memoryd = Path(args.memoryd).resolve()
     check(memoryd.is_file(), f"memoryd does not exist: {memoryd}")
-    model = args.model or discover_model(args.base_url)
+    base_url = DEFAULT_GATEWAY_URL if args.gateway_default else args.base_url
+    model = DEFAULT_GATEWAY_MODEL if args.gateway_default else (args.model or discover_model(base_url))
     report: dict[str, Any] = {
         "status": "FAIL",
         "memoryd": str(memoryd),
-        "model_base_url": args.base_url,
+        "model_base_url": base_url,
         "model": model,
         "checks": [],
     }
@@ -218,18 +221,29 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 "ram_budget_mb": 4096,
                 "max_latency_ms": args.max_latency_ms,
             }
+            if args.gateway_default:
+                initial = next(row for row in client.model_status()["models"] if row["purpose"] == "summary")
+                record("summary-disabled-by-default", not initial["enabled"] and initial["model_id"] is None, initial)
             configured = client.privacy.update_settings(
                 summary_interval_turns=5,
                 summary_retention_days=7,
-                summary_model=model_config,
+                summary_model={"enabled": True} if args.gateway_default else model_config,
                 idempotency_key=f"summary-model-config-{uuid.uuid4()}",
-            )
+            )["summary_model"]
+            expected_endpoint = None if args.gateway_default else base_url
             record(
                 "summary-model-enabled",
-                configured["summary_model"]["enabled"] is True
-                and configured["summary_model"]["base_url"] == args.base_url,
-                configured["summary_model"],
+                configured["enabled"] is True and configured["base_url"] == expected_endpoint,
+                configured,
             )
+            if args.gateway_default:
+                binding = next(row for row in client.model_status()["models"] if row["purpose"] == "summary")
+                record(
+                    "implicit-gateway-binding",
+                    configured["model"] is None and (binding["provider"], binding["model_id"], binding["enabled"])
+                    == ("gateway", model, True),
+                    binding,
+                )
 
             session_id = f"summary-model-{uuid.uuid4().hex[:12]}"
             turns = [
@@ -243,9 +257,24 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 append_turn(client, session_id, index, user, assistant)
                 for index, (user, assistant) in enumerate(turns, 1)
             ]
-            context = client.sessions.get_context(
-                session_id, include_events=True, include_summary=True, event_limit=20
-            )
+            if args.max_append_latency_ms is not None:
+                record("append-latency-bounded", max(latencies) < args.max_append_latency_ms, {
+                    "observed_ms": round(max(latencies), 2),
+                    "limit_ms": args.max_append_latency_ms,
+                })
+
+            def ready_context():
+                return client.sessions.get_context(
+                    session_id, include_events=True, include_summary=True, event_limit=20
+                )
+
+            deadline = time.monotonic() + configured["max_latency_ms"] / 1000 + 5
+            context = ready_context()
+            while (context.get("summary") or {}).get("producer") != "memoryd.model":
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.2)
+                context = ready_context()
             summary_row = context.get("summary") or {}
             summary = summary_row.get("summary") or {}
             encoded_summary = json.dumps(summary, ensure_ascii=False)
@@ -337,6 +366,8 @@ def main() -> int:
     parser.add_argument("--base-url", default="http://127.0.0.1:8081/v1")
     parser.add_argument("--model", default="")
     parser.add_argument("--max-latency-ms", type=int, default=15000)
+    parser.add_argument("--gateway-default", action="store_true", help="enable summaries without overriding the Gateway binding or timeout")
+    parser.add_argument("--max-append-latency-ms", type=int, help="fail if an assistant event acknowledgement reaches this latency")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     try:

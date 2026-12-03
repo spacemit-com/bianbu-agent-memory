@@ -157,7 +157,9 @@ pub fn required_capability(method: &str) -> Option<&'static str> {
         "audit.status" => Some(AUDIT_STATUS),
         "audit.list" | "audit.export" => Some(AUDIT_READ),
         "audit.record" => Some(AUDIT_WRITE),
-        "privacy.settings.get" | "privacy.export_data" => Some(PRIVACY_READ),
+        "privacy.settings.get" | "privacy.export_data" | "system.model_status" => {
+            Some(PRIVACY_READ)
+        }
         "privacy.settings.update" | "privacy.import_data" => Some(PRIVACY_WRITE),
         "privacy.clear_history" | "privacy.clear_all" => Some(FORGET),
         _ => None,

@@ -129,6 +129,7 @@ Common APIs:
 | `client.long_term.search_headers(...)` | `long_term.search_headers` | Search long-term memory headers; with semantic search enabled, results use lexical + vector RRF ranking |
 | `client.long_term.get_many(...)` | `long_term.get_many` | Read authoritative memories |
 | `client.privacy.settings()` | `privacy.settings.get` | Read configuration |
+| `client.model_status()` | `system.model_status` | Read the recall/summary model bindings (read-only; no network, no inference) |
 | `client.privacy.update_settings(...)` | `privacy.settings.update` | Partially update configuration |
 | `client.privacy.export_data(...)` | `privacy.export_data` | Export data |
 | `client.privacy.import_data(...)` | `privacy.import_data` | Restore data from an export document (confirmation required) |
@@ -193,6 +194,7 @@ The BiBit "Settings > Memory" page calls these operations through the host capab
 - `privacy.settings.get` / `privacy.settings.update`
 - `privacy.clear_history` / `privacy.clear_all`
 - `privacy.export_data` / `privacy.import_data`
+- `system.model_status` (read-only model bindings for the local-models panel; no address or credential in the payload)
 
 The page owns only the UI. The host injects the trusted identity, and the Adapter
 forwards the request to memoryd. Confirmation tokens for delete, export, and import

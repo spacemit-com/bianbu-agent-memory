@@ -824,6 +824,10 @@ impl Store {
             "runtime.list_checkpoints" => self.list_checkpoints(identity, request),
             "system.health" => self.health(),
             "system.stats" => self.stats(identity),
+            // Read-only model bindings for the settings page. It reads the
+            // product config only: no Gateway call, no model load, no
+            // inference, and no address/credential/data in the payload.
+            "system.model_status" => self.model_status(),
             _ => Err(ServiceError::new("NotFound", "unknown protocol method")),
         };
         let handler_us = handler_started.elapsed().as_micros();
@@ -1910,6 +1914,13 @@ fn identity_mismatch(identity: &MemoryIdentity, params: &Value) -> bool {
     })
 }
 
+/// Read methods that leave a durable `memory_read` audit row.
+///
+/// `system.model_status` is deliberately absent: it reports configuration
+/// bindings (no memory text, no addresses, no credentials) and the settings
+/// page polls it every few seconds, so one audit row per poll would only grow
+/// the spool. `system.health` and `system.stats` are unaudited for the same
+/// reason: they are status reads, not memory reads.
 fn is_audited_read(method: &str) -> bool {
     matches!(
         method,

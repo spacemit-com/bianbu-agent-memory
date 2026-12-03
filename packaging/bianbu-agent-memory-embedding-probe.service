@@ -1,0 +1,26 @@
+[Unit]
+Description=Probe AI Gateway for the Bianbu Agent Memory embedding model
+Documentation=file:///usr/share/doc/bianbu-agent-memoryd/GATEWAY_EMBEDDING_INTEGRATION.md
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/bianbu-agent-memory-embedding-probe
+TimeoutStartSec=25s
+# Retain the retry budget between ticks; /run clears at reboot.
+RuntimeDirectory=bianbu-agent-memory-embedding-probe
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+UMask=0077
+NoNewPrivileges=true
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost

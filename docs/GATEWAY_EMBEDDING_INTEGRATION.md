@@ -1,6 +1,9 @@
 # Memory 语义检索接入 spacemit-ai-gateway 实施方案
 
-状态：已实施，K3 实测验证通过（V1.2，2026-09-22）
+状态：已实施，K3 实测验证通过（V1.2，2026-09-22）。2026-11-21（V1.3）起 systemd 单元
+改为 `Type=exec` + 退出码重试语义、打包侧改由 debhelper 管理启停（§7.3.1、§11.4）：
+**本次改动只做本地静态校验，K3 打包/安装验证由打包流程完成**；§8 的 K3 数字仍是
+0.1.17–0.1.19 当时的单元形态，未改写。
 
 适用设备：K3（Bianbu，rv64gcv），spacemit-ai-gateway 0.1.15
 
@@ -177,20 +180,38 @@ Memory 若依赖它，随时可能在一次 bibit 重新部署后以"维度相�
 ### 7.3 provisioner
 
 `packaging/bianbu-agent-memory-embedding-provision`（Python 3 标准库，不引入新
-依赖）+ `packaging/bianbu-agent-memory-embedding-provision.service`（oneshot）。
-逻辑：
+依赖）+ `packaging/bianbu-agent-memory-embedding-provision.service`（systemd
+`Type=exec`，见 §7.3.1）。运行逻辑：
 
-1. `GET /v1/embed/healthz` —— gateway 不在则记一行日志并以 0 退出（非致命）；
-2. `GET /v1/embed/models` —— 找到目标模型；
-   - `available` → `POST /models/{id}/download`，轮询 `GET /models/{id}/download`
-     直到 `downloaded`（有界超时，可被 systemd 停止打断）；
-   - `error` → 记日志退出；
+1. **就绪探测**：`bianbu-agent-memory-embedding-probe.timer` 每 30 s 启动一次只读探测，
+   启用后的首次探测最迟在下一个 30 s 边界。单轮调用 `--check` 的硬超时为 5 s；接口必须
+   返回有效清单并包含唯一的本地 Q8 条目，`available` 即可触发准备。接口未就绪
+   或目录缺项时不启动准备服务，也不消耗准备重试配额。准备服务启动后再读一次清单。
+2. 按目标模型状态准备文件：
+   - `available` → `POST /models/{id}/download`，以 5 s 间隔轮询
+     `GET /models/{id}/download` 直到 `downloaded`（总预算 1800 s，可被 systemd
+     停止打断）；
+   - `error` → 按 gateway 返回的可重试标记决定可恢复准备失败（76）或明确失败（1）；
 3. 若模型已在运行，先 `POST /models/unload`（加载是幂等的：进程已在运行时
    `load` 只会返回成功而不会重启它，因此活跃进程可能带着推理路径自动加载用的
    `embed.default_args`，必须停掉才能重新钉参数）；再 `POST /models/load`，
    `extra_args` 显式钉死
    `--pooling last --embd-normalize <标定值> --ctx-size 4096 --parallel 1`；
-4. **不调用 `switch`**，保持 `_current_model` 指向 `bibit-embed`。
+4. **不调用 `switch`**，保持 `_current_model` 指向 `bibit-embed`；
+5. **金样自检**：`POST /v1/embed/embeddings` 跑 6 条中文文本，最低余弦 ≥ 0.999
+   才放行，并重新读一次 `local_path` 打印到 journal。
+
+系统单元使用 `--managed`；退出码决定定时器后续行为：
+
+| 退出码 | 含义 | 定时器的反应 |
+| --- | --- | --- |
+| 0 | 下载、固定参数加载和金样校验均已通过 | 停止本次开机轮询；定时器保持开机启用 |
+| 1 | 不可重试的下载、加载或金样失败 | 保留失败状态和日志，停止轮询，待人工修正 |
+| 75 | 只读探测成功后、准备任务再次检查时 Gateway 又未就绪 | 下一轮继续只读探测，不受总次数限制 |
+| 76 | 可恢复的下载、轮询失败或 Q8 正在加载 | 至少间隔 5 分钟，最多自动重试三次；重启后预算重置 |
+
+原手动 CLI 的 `--skip-if-gateway-unit-missing`/退出码 77 保持兼容，不用于系统单元，
+也不算校验成功。
 
 默认加载参数为 `--pooling last --embd-normalize 2 --ctx-size 4096 --parallel
 1`；其中 `--embd-normalize 2` 与该 build 的内置默认值相同（已由
@@ -200,31 +221,41 @@ Memory 若依赖它，随时可能在一次 bibit 重新部署后以"维度相�
 `default_args`，这是唯一能免疫 bibit 改写 `embed.default_args` 的手段。
 
 已知局限：gateway 重启会丢失加载态，而推理路径的自动加载只用 `default_args`。
-因此 provisioner 挂在 `After=spacemit-ai-gateway.service`，并在设置页 action 中可重复调用。
-即使未重新 provision，向量语义仍与基线一致（已实测 1.0），只是 RSS 会回到默认值。
+如需重新固定加载参数，按 §11.4 单独重跑准备服务；完成后的定时器不会随 Gateway 单独重启而重新运行。
 
-注意 memoryd 的 unit **不**与该 oneshot 做 `After=` 排序：首次 provision 可能要
+注意 memoryd 的 unit **不**与 provisioner 做 `After=` 排序：首次 provision 可能要
 下载 ~640 MiB，把 memoryd 排在它后面会让守护进程白等数分钟（期间 SQLite/FTS5
-本可正常服务）。两者只在开机事务里并行启动，memoryd 靠后台重试补齐向量。
+本可正常服务）。memoryd 不等待定时器或准备服务，靠后台重试补齐向量。
+
+#### 7.3.1 systemd 单元和软件包接线
+
+定时器是两项任务的唯一自动入口，不 `Wants=` Gateway，不阻塞开机或 dpkg。
+探测服务从 systemd 读取准备服务状态：运行中直接返回；通过校验、失败不可重试
+或重试用尽时，停止本次轮询。具名的 root 调度器只负责 systemd 启停，HTTP 子进程
+仍以 `bianbu-memory:bianbu-agent` 执行，且仅可访问回环地址。准备服务为静态的
+`Type=exec`、`RemainAfterExit=yes`，单次工作硬上限 45 分钟，不自行重启。
+
+`debian/bianbu-agent-memoryd.postinst` 清理旧版直接启动准备服务的 enablement，
+并停止仍在运行或 `active (exited)` 的旧任务。debhelper 只自动启用/启动定时器，
+不直接启动探测或准备服务；镜像 chroot 只记录开机启用，不执行服务。已禁用新版
+定时器的机器升级时保持禁用。测试接入 `dh_auto_test`。
 
 ### 7.4 调用到 spacemit-ai-gateway 的接口清单
 
-全项目只用到 `/v1/embed/*` 一个域，共 7 个接口；**运行期的只有第 1 个**，其余 6 个
-只在打包安装/启动阶段由 provisioner 调一次。每个接口的成功判定与失败处理：
+Memory 使用 `/v1/embed/*`；运行期的向量请求和准备任务共用向量接口，其余模型管理请求由准备任务发起。
 
 | # | 接口 | 调用方 | 用途 | 成功判定 | 失败处理 |
 | --- | --- | --- | --- | --- | --- |
 | 1 | `POST /v1/embed/embeddings` | memoryd（运行期，唯一） | 文本 → 1024 维向量：写入侧打底、检索侧查询 | HTTP 200 且 `data` 条数等于请求条数、`index` 不重复不越界、每个向量维度等于配置 `dims`、分量全部有限 | 非 200 → `Status(code)`；响应截断/字段缺失/数量不符/`index` 越界或重复/维度不符/非数字/非有限 → `Malformed`；连接或读写错误 → `Transport`；`WouldBlock`/`TimedOut` → `Timeout`；响应 > 16 MiB、批大小 0 或 > 128 → `Malformed`（在发请求前就拒绝）。**检索路径**把单请求超时钳在 2 s 预算内，失败即静默降级到词法检索；**写入/索引路径**失败由后台任务按 60 s 起的退避重试接管，不阻塞写入 |
-| 2 | `GET /v1/embed/healthz` | provisioner | gateway 是否在 | HTTP 200 | 连不上 → 记一行日志 `return 0`（非致命；词法降级继续可用） |
-| 3 | `GET /v1/embed/models` | provisioner | 列出模型，取目标 id 的状态 | HTTP 200 且 body 是数组 | 非 200 / 结构不符 / 找不到目标 id → 记日志 `return 0`（该 id 可能由后续 gateway 配置提供） |
-| 4 | `POST /v1/embed/models/{id}/download` | provisioner | 触发下载（仅当状态不在 `downloaded`/`loading`/`loaded`） | HTTP 200 | 非 200 → `return 1` |
-| 5 | `GET /v1/embed/models/{id}/download` | provisioner | 轮询下载进度 | HTTP 200 且 body 是对象、`status=downloaded` | 非 200 / 结构不符 / `status=error` → `return 1`；有界超时（默认 1800 s）后仍在下载 → 记一行日志 `return 1`（下载在 gateway 侧继续） |
-| 6 | `POST /v1/embed/models/unload` | provisioner | 停掉已在运行的 memory 模型，好让下一次 load 决定它的启动参数 | HTTP 200 | 非 200 → `return 1` |
-| 7 | `POST /v1/embed/models/load` | provisioner | 用钉死的 `extra_args` 加载并常驻 | HTTP 200（gateway 内部最多 health-check 120 s，脚本超时给 180 s） | 非 200 → `return 1` |
+| 2 | `GET /v1/embed/models` | provisioner | 等待管理接口、读取目标模型 | HTTP 200，且包含唯一、可识别的本地 Q8 条目 | HTTP 未就绪或清单缺 Q8 时每 30 s 只读探测，尚不启动准备任务 |
+| 3 | `POST /v1/embed/models/{id}/download` | provisioner | 触发缺失模型下载 | HTTP 200 | 拒绝或断连时只复查一次进度，证明确实在途或已落盘才继续，否则按原错误分类退出 |
+| 4 | `GET /v1/embed/models/{id}/download` | provisioner | 轮询下载进度（5 s 间隔） | 模型为 `downloaded`、`loading` 或 `loaded` | `error` 只有明确 `retriable=true` 才重试；整个下载预算 1800 s 用尽，托管模式返回 76，不取消 Gateway 中已在途的下载 |
+| 5 | `POST /v1/embed/models/unload` | provisioner | 只停已在运行的 Memory Q8，以便重新固定加载参数 | HTTP 200 | 失败返回 1，不自动重试 |
+| 6 | `POST /v1/embed/models/load` | provisioner | 用固定 `extra_args` 加载 | HTTP 200，脚本超时 180 s | 失败返回 1，不自动重试 |
 
 加载完成后 provisioner 再用接口 1 做一次金样比对：6 条中文文本的最低余弦 ≥ 0.999 才
-算通过，否则 `return 1`——这是唯一一个"反正是后台任务却也按致命处理"的失败，因为它
-意味着模型被换成了另一个向量空间（语义检索会静默变错，而不是变慢）。
+算通过。**金样不通过或 load 失败按明确失败（1）处理**，而不是"后台任务失败了也无所谓"：前一类意味着模型被换成了另一个向量空间
+（语义检索会静默变错，而不是变慢），重复加载不能代替校验。下载过程可恢复错误由定时器按 §7.3.1 退避重试。
 
 **不调用的接口**：`POST /models/switch`（会抢走 bibit 的 `_current_model` 指针，见
 §2）与 `deregister`（见 §9）。因此本方案对意图模块的可见影响只有"多了一个别的模型
@@ -260,17 +291,14 @@ memoryd 的向量过期判定依据 `e.model!=?4 OR e.dims!=?5`
 
 
 ### 7.7 安装期输出（对齐 bibit-intent）
-bibit-intent 装完之后 dpkg 会讲三件事：模型初始化是异步的（在
-`bibit-intent-models.service`）、它带的 MCP 由 Runtime 插件分发而不写用户主目录、
-以及 `llm:` / `embed:` 两个模型各自的落盘路径。0.1.19 起 Memory 用同一套形状给出
-对应的四行：
+bibit-intent 装完之后 dpkg 会讲模型初始化是异步的、以及 `llm:` / `embed:` 两个
+模型各自的落盘路径。0.1.19 起 Memory 用同一套形状给出对应的三行：
 | 何时 | 输出 | 对应 bibit-intent |
 | --- | --- | --- |
 | 装 `bianbu-agent-memoryd` | `bianbu-agent-memoryd: model initialization runs asynchronously in bianbu-agent-memory-embedding-provision.service` | `bibit-intent: model initialization runs asynchronously in bibit-intent-models.service` |
 | 装 `bianbu-agent-memoryd` | `bianbu-agent-memoryd: recall stays lexical until the Gateway has the embedding model` | 无对应句（见下） |
-| 装 `bianbu-agent-memory`，且 Runtime 的 `bianbu.memory` 插件在位 | `bianbu-agent-memory: Runtime Memory Plugin ships this MCP; no per-user manifest is installed` | `bibit-intent: Runtime Bibit Plugin ships this MCP; no per-user manifest is installed` |
 | provisioner 每次跑完（journal，不是 dpkg 输出） | `[memory-embedding-provision] verified Gateway model at /home/example/.cache/models/embed/Qwen3-Embedding-0.6B-Q8_0.gguf` | `embed: verified Gateway model at /home/example/.cache/models/embed/Qwen3-Embedding-0.6B-Q4_0.gguf` |
-三处差异是有意的：
+两处差异是有意的：
 - **路径那行落在 journal**：bibit-intent 在 postinst 里同步跑模型迁移，所以能在安装
   阶段打印路径；Memory 的首次拉取是 ~640 MiB、按设计异步（§7.3），postinst 拿不到
   路径。把"刚验证过的是哪个文件"放进 provisioner 的 journal，语义相同
@@ -280,11 +308,17 @@ bibit-intent 装完之后 dpkg 会讲三件事：模型初始化是异步的（�
   的模型，下载前那次读到的 `local_path` 还是 `null`。
 - **多一句词法降级**：Memory 在 Gateway 没有模型时仍然可用，只是没有语义召回。这句
   把"装完就能用、语义要等一会儿"说在前面，省掉一次「为什么语义检索没结果」的误报。
-- **MCP 那句带存在性判断**：`bianbu.memory` 插件由 `bianbu-agent-runtime` 提供，
-  Memory 自己的两个包从不写用户主目录的 MCP 清单（两份 id 不同，会同时被加载）；
-  插件不在时不打印，避免给出一个当时不成立的承诺。
+- **不再打印 MCP 归属**：`bianbu.memory` 插件由 `bianbu-agent-runtime` 提供，Memory
+  自己的两个包从不写用户主目录的 MCP 清单，也不检测 Runtime 的插件布局；0.1.39 起
+  与 bibit-intent 一致，postinst 对 MCP 一句话都不说。
 
 ## 8. 验证
+
+> **历史记录说明**：本节各小节（§8.1–§8.6）的「已验证」结果都来自 0.1.17–0.1.19
+> 当时的单元形态——`Type=oneshot`、`TimeoutStartSec=15min`、由 postinst 手工
+> `systemctl --no-block start`、gateway 不可用时 provisioner 退出 0。2026-11-21 起
+> 单元改为 `Type=exec` + 退出码语义（§7.3.1），下载/卸载/加载/金样这套业务逻辑与
+> 参数均未改变；下面的数字、命令输出与结论保持原样，不再按新形态改写。
 
 **一致性闸门**
 
@@ -515,7 +549,7 @@ write-ahead log 里还留着未 checkpoint 的帧，SQLCipher 就返回
 | --- | --- |
 | 打包 | `bianbu-agent-memoryd_0.1.19_riscv64.deb`（2 746 254 B）、`bianbu-agent-memory_0.1.19_all.deb`（87 946 B） |
 | 安装 | `sudo dpkg -i` 退出码 0，0.1.18 → 0.1.19 |
-| 安装输出 | `正在设置 bianbu-agent-memoryd (0.1.19) ...` 之后两行：`bianbu-agent-memoryd: model initialization runs asynchronously in bianbu-agent-memory-embedding-provision.service`、`bianbu-agent-memoryd: recall stays lexical until the Gateway has the embedding model`；`正在设置 bianbu-agent-memory (0.1.19) ...` 之后一行：`bianbu-agent-memory: Runtime Memory Plugin ships this MCP; no per-user manifest is installed` |
+| 安装输出 | `正在设置 bianbu-agent-memoryd (0.1.19) ...` 之后两行：`bianbu-agent-memoryd: model initialization runs asynchronously in bianbu-agent-memory-embedding-provision.service`、`bianbu-agent-memoryd: recall stays lexical until the Gateway has the embedding model`；`bianbu-agent-memory` 当时还会多打一行 MCP 归属说明（0.1.39 起删除） |
 | provisioner 输出 | journal 多一行 `[memory-embedding-provision] verified Gateway model at /home/example/.cache/models/embed/Qwen3-Embedding-0.6B-Q8_0.gguf`，位于 `parity: worst cosine 1.000000 over 6 texts` 之后 |
 | 二进制一致性 | `/usr/libexec/bianbu-agent-memoryd` md5 `e85afc58e2a050158627ec75ae758bf1`，与设备构建目录 `target/release/bianbu-agent-memoryd` 经 `strip --remove-section=.comment --remove-section=.note --strip-unneeded` 后逐字节一致 |
 | 进程 | memoryd `--version` 报 0.1.19（与 `dpkg -s` 的 `Version: 0.1.19` 一致）；MainPID 2067539、23:15:20 启动；**无 drop-in、无环境覆盖** |
@@ -601,7 +635,8 @@ P95 ≤ 2 s，不可用时降级回 FTS）与 `MEM-INT-05-01`。
   `scripts/k3-agent-memory-runtime-start.sh`、`scripts/k3-agent-memory-stack-start.sh`
   （本次 `git clone` 取到设备 `/home/example/rt-main` 供核对）；
 - 设备上装的 `bianbu-agent-runtime 0.1.120` 已经带同一份插件
-  （`/usr/share/bianbu-agent-runtime/plugins/bianbu.memory`），生产 Runtime（9899）在跑
+  （`/usr/share/bianbu-agent-runtime/plugins/bianbu.memory`；0.1.224 起移入
+  `agents/<expert>/plugins/`），生产 Runtime（9899）在跑
   且加载了它，注册表 `/run/bianbu/agent-runtime/memory-registry` 有活跃注册；
 - 因此**不再需要** `/home/example/personal-agent-runtime-memory-fix` 这类源码 checkout
   + venv（那个目录此前已被清理，现在也不必要）：装好的 venv 加一份开发配置就够。
@@ -641,7 +676,7 @@ socket / 库 / key package，`--development-agent-name` 与 Runtime 侧的测试
 | bibit 的 `configure-gateway-embedding.py` 改写 `embed.default_args` | provisioner 用 `extra_args` 钉死关键参数；一致性自检兜底 |
 | gateway 重启丢失加载态 | 推理路径会自动重新加载（实测 6.3 s 冷启动）但用的是共享 `embed.default_args`，RSS 会从 1.78 GB 涨到 4.98 GB；provisioner 随 gateway 启动重跑、先 unload 再 load，把参数钉回去；向量语义不受影响 |
 | 首次请求触发自动加载拖慢检索 | 实测冷启动 6.3 s，远超 1.5 s 交互预算，因此必须由 provisioner 在启动阶段预加载 |
-| provisioner 与 gateway 启动竞争 | unit 用 `After=` + 有界重试；失败不影响 memoryd |
+| provisioner 与 gateway 启动竞争 | 独立定时器每 30 s 查模型清单；未就绪不启动准备任务；失败不影响 memoryd |
 | gateway 成为语义检索单点 | memoryd 保持词法降级路径；gateway 停止不阻塞写入与 FTS |
 | `deregister` 泄漏 llama-server 进程 | 上报 gateway；本方案不使用 deregister |
 
@@ -674,6 +709,10 @@ socket / 库 / key package，`--development-agent-name` 与 Runtime 侧的测试
       memoryd 重启后改用 gateway，存量向量因 `model` 变化被判 stale 并在
       60 s 内后台重建完成。结果与验收证据见 §8.2；回滚方式见第 9 节。
 - [x] 清理 K3 上的退役残留（旧模型副本 + `embedding.env`，2026-10-12；见 §11.5）
+- [x] systemd 单元改为 `Type=exec` + 退出码语义（0/1/75/77），打包侧启停交给 debhelper
+      （2026-11-21；本地静态校验：`sh -n`、`systemd-analyze verify`、沙箱
+      `dh_installsystemd` 生成的维护脚本片段，见 §7.3.1、§11.4。K3 打包/安装与失败
+      分类实测由打包流程完成，本文档 §8 的历史数字不代表新形态）
 
 ## 11. 链路速览：下载与推理的归属（2026-10-12 补充）
 
@@ -729,19 +768,11 @@ llama-server（gateway spawn，不是 memory 启动）
 ### 11.2 安装期（provisioner 只负责「让模型就位并钉住参数」）
 
 ```text
-bianbu-agent-memoryd.postinst ──(systemctl --no-block start)──►
-bianbu-agent-memory-embedding-provision.service（oneshot，After=spacemit-ai-gateway）
-        │
-        ▼  /usr/libexec/bianbu-agent-memory-embedding-provision
-   GET  /v1/embed/healthz                    网关不在 → 记一行日志，exit 0（非致命）
-   GET  /v1/embed/models                     该 id 不存在 → 记日志，exit 0
-   POST /v1/embed/models/{id}/download       + GET 轮询进度（有界 1800 s）
-   POST /v1/embed/models/unload              已加载则先停，好让下次 load 决定参数
-   POST /v1/embed/models/load                extra_args 钉死启动参数
-   金样自检 POST /v1/embed/embeddings        6 条中文文本最低余弦 ≥ 0.999 才放行
-        │
-        ▼
-   journal 一行「verified Gateway model at <local_path>」
+debhelper 启动 bianbu-agent-memory-embedding-probe.timer
+    每 30 s GET /v1/embed/models，只读等待唯一的本地 Q8 条目
+    可用时异步启动 bianbu-agent-memory-embedding-provision.service
+    下载或复用 GGUF → 固定参数加载 Q8 → 金样校验
+    校验成功或明确失败 → 停止轮询；暂时未就绪 → 继续探测；可恢复准备失败 → 有界退避
 ```
 
 ### 11.3 归属表
@@ -760,18 +791,45 @@ bianbu-agent-memory-embedding-provision.service（oneshot，After=spacemit-ai-ga
 正是为了在 bibit 重新部署改写共享默认参数时，Memory 的向量空间不会在维度不变的前提下
 被换掉。
 
-### 11.4 运维命令
+### 11.4 运维命令与失败分类
 
 ```bash
-# 上一次 provisioning 的结果（含金样自检与已验证模型路径）
-journalctl -u bianbu-agent-memory-embedding-provision.service -n 10 --no-pager
-# gateway 重启后把加载参数钉回去（自带 unload + load）
+# 查看定时器与准备服务；只有 active (exited) 且 ExecMainStatus=0 表示准备完成
+systemctl status bianbu-agent-memory-embedding-probe.timer
+systemctl status bianbu-agent-memory-embedding-provision.service
+systemctl show -p ActiveState -p SubState -p ExecMainStatus -p NRestarts \
+  bianbu-agent-memory-embedding-provision.service
+
+# 上一次 provisioning 的过程（含退出码、金样自检与已验证模型路径）
+journalctl -u bianbu-agent-memory-embedding-probe.service -u bianbu-agent-memory-embedding-provision.service -n 40 --no-pager
+
+# gateway 重启后把加载参数钉回去（自带 unload + load）。unit 已是 active (exited)
+# 时 `start` 不会重跑，必须用 restart
 sudo systemctl restart bianbu-agent-memory-embedding-provision.service
-# 只看状态、不做任何变更
+
+# 只看 gateway 侧模型状态、不做任何变更；退出 0 只表示 gateway 答了，
+# 不代表模型已经就绪（就绪要看 status 的 ExecMainStatus）
 sudo /usr/libexec/bianbu-agent-memory-embedding-provision --check
+
 # 网关侧模型清单与加载态
 curl -s http://127.0.0.1:18790/v1/embed/models
 ```
+
+失败分类（看 `ExecMainStatus=` 与 journal 里 `[memory-embedding-provision]` 开头的行）：
+
+| 现象 | 含义 | 处置 |
+| --- | --- | --- |
+| `active (exited)`，`ExecMainStatus=0` | 准备完成 | 无需处理 |
+| 定时器 `active (waiting)`，准备任务尚未启动 | Gateway 未就绪或清单缺 Q8 | 检查 Gateway 监听和 Q8 注册；定时器会继续探测 |
+| `ExecMainStatus=75` | 启动准备服务时 Gateway 暂时失去就绪 | 下一次探测继续等待 |
+| `ExecMainStatus=76` | 可恢复准备失败 | 最少间隔 5 分钟、最多再试三次；耗尽时探测日志注明 |
+| 永久失败或运行超时 | 不可重试的下载、加载、金样校验失败或超出 45 分钟硬上限 | 按日志排查，确认 Gateway 就绪后手动 `restart` 准备服务 |
+| 定时器 `disabled` | 管理员禁用了自动探测 | 需要时 `sudo systemctl enable --now bianbu-agent-memory-embedding-probe.timer` |
+
+两条容易踩的坑：
+
+- `systemctl start` 对 `active (exited)` 的单元是空操作；重跑一次性任务请用 `restart`。
+- 装包/升级只启动定时器，不等待模型；以准备服务退出码 0 和金样日志为准。
 
 ### 11.5 退役残留清理记录（2026-10-12，K3 192.0.2.10）
 

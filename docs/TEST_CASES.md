@@ -352,6 +352,39 @@ python3.13 scripts/k3_dplus_runtime_regression.py \
 
 预期 `K3_DPLUS_RUNTIME_REGRESSION_OK`：新值覆盖旧 slot、同义问题召回新值、active mapping 为 1、dead/retry 为 0。Provider 不可用时另执行 `Embedding` 降级用例，确认 FTS 仍可用。
 
+### 5.4 Embedding provisioner 的退出码、重试与恢复（当前行为，2026-11-21 起）
+
+`bianbu-agent-memory-embedding-provision.service` 是 `Type=exec` 的一次性准备任务：
+装包/升级由 debhelper 的 systemd 片段 enable 并 start/restart，`dpkg -i` **不等待**
+~640 MiB 下载与模型加载；结果以 `ExecMainStatus` 与 journal 判定，失败分类与恢复
+步骤同 `docs/GATEWAY_EMBEDDING_INTEGRATION.md` §11.4。判定命令：
+
+```bash
+systemctl status bianbu-agent-memory-embedding-provision.service
+systemctl show -p ActiveState -p SubState -p ExecMainStatus -p NRestarts \
+  bianbu-agent-memory-embedding-provision.service
+journalctl -u bianbu-agent-memory-embedding-provision.service -n 20 --no-pager
+```
+
+| 编号 | 场景 | 步骤 | 预期结果 | 当前状态 |
+| --- | --- | --- | --- | --- |
+| K3-PKG-08 | 准备单元的安装/升级行为 | 记录安装或升级两个 deb 的耗时；装完查 `systemctl is-enabled` 与 `systemctl status` | `dpkg -i` 在秒级返回、不等模型；单元 enabled；`Type=exec` 使其启动后先 `active (running)`（下载/加载期间）；升级走 debhelper 片段的 `restart`（会重跑一次 provision） | 需执行（K3） |
+| K3-PROV-01 | 正常准备 → 0 | gateway 在位、模型未下载时安装或 `restart` 本单元 | journal 依次出现 download → `loaded with --pooling last …` → `parity: worst cosine 1.000000 over 6 texts` → `verified Gateway model at …`；`ExecMainStatus=0`、`SubState=exited`、`ActiveState=active` | 需执行（K3，新 unit 形态）；0.1.19 同链路的旧形态证据见 §7.3 VEC-10 历史与 `docs/GATEWAY_EMBEDDING_INTEGRATION.md` §8.4/§8.5 |
+| K3-PROV-02 | 本机无 gateway 单元 → 77 | 在未安装 `spacemit-ai-gateway` 的机器上安装本包或 `restart` 本单元 | 30 s 内退出 77；`ActiveState=active`、`SubState=exited`（不是 `failed`）；memoryd 仍 active，检索走 FTS | 需执行（K3） |
+| K3-PROV-03 | Gateway 未就绪 → 75 并自动重试 | 在隔离环境中用假 Gateway 延迟监听超过 30 s，在第一次退避结束前恢复 | 第一次运行退出 75；60 s 后自动重试，接口可读后继续准备 | 需端到端验证 |
+| K3-PROV-04 | 永久失败 → 1 不重试 | 用假 Gateway 返回不含 Q8 的合法清单 | 退出 1，不调下载、加载接口；日志指出清单缺项 | 本地回归已覆盖 |
+| K3-PROV-05 | 启动限流 | 在隔离环境中保持已安装的假 Gateway 不响应，等待自动重试 | 最多执行 3 次；日志出现 `Start request repeated too quickly` 或 `start-limit-hit`，后续不再启动 | 本地临时单元已覆盖 |
+| K3-PROV-06 | 45 min 硬上界 | 在临时单元中缩短 `RuntimeMaxSec`，模拟连续阻塞 | 达到硬上界后任务失败且不自动重试；真实 Gateway 侧已在途的下载可能继续 | 需执行 |
+| K3-PROV-07 | 管理员 disable | 在隔离环境中停用并 disable 准备单元后升级本包 | 升级后不会重新 enable 或启动准备单元 | 需安装验证 |
+
+**恢复步骤（与 README.Debian、`docs/GATEWAY_EMBEDDING_INTEGRATION.md` §11.4 一致）**
+
+1. 先看退出码：`systemctl show -p ExecMainStatus bianbu-agent-memory-embedding-provision.service`。
+2. `0` / `77`：无需处理。`77` 表示本机没装 gateway；装好后下次开机或 `systemctl restart` 本单元即会重跑。
+3. `75`：等自动重试；若日志显示启动已被限流，先确认 `curl -s http://127.0.0.1:18790/v1/embed/models` 能看到 Q8，再 `sudo systemctl reset-failed bianbu-agent-memory-embedding-provision.service` 并 `sudo systemctl restart bianbu-agent-memory-embedding-provision.service`。
+4. `1`：按 journal 修 gateway 的模型清单/状态，或重装本包（金样随包分发）；修好后同样先 `reset-failed` 再 `restart`。
+5. 任何情况下重跑一次性任务都用 `restart`：unit 成功后会停在 `active (exited)`，此时 `start` 是空操作。
+
 ## 6. 同步、DBus 与已退役的 Capsule
 
 Capsule/云备份用例（原 BK-01..BK-07）随 2026-10-16 产品变更移出本分支，完整用例见
@@ -410,7 +443,7 @@ python3.13 scripts/k3_scale_recovery_acceptance.py \
 | VEC-07 | 十万条门控 | `scripts/k3_vector_perf_acceptance.py --records 100000 --clients 8 --ops 400` | 8 并发热/冷两相 search P95 ≤ 2000ms；降级路径零错误 | 已验证（M5 复跑 2026-09-10：热 1594 / 冷 1601ms PASS，基准文档 §7.8） |
 | VEC-08 | 检索质量与前缀 A/B | `scripts/k3_embedding_quality_eval.py` | recall@5(instruct) ≥ fts + 0.15 且 ≥ noinstruct；失败案例转储归档 | 已验证（M6 2026-09-10：增益 +0.30 PASS、前缀持平，基准文档 §7.4） |
 | VEC-09 | Runtime e2e | `BIANBU_MEMORY_ENGINE=native` 隔离栈（`scripts/k3_semantic_e2e_stack_start.sh` 起 9898 的 Runtime + 开发态 memoryd）+ `scripts/k3_semantic_e2e_runtime.py`（测试专家） | 改写查询硬断言 top-1 + Runtime 回答含标记；停服后 FTS 回退可用 | 已验证（0.1.19，2026-09-23 K3 连跑两次全 PASS：改写查询 rank 1 而关 embedding 时 rank 0、Runtime 回答含标记、unload 后 FTS 回退可用且按钉死参数恢复；见 `docs/GATEWAY_EMBEDDING_INTEGRATION.md` §8.6） |
-| VEC-10 | Provisioning 单元 | `bianbu-agent-memory-embedding-provision` 在 gateway 缺失 / 模型 id 未知时的退出码；`POST /v1/embed/models/unload` 卸载模型后跑查询；重跑该单元 | gateway 缺失或模型 id 未知 → 记一行日志、退出 0、不阻塞 boot；卸载模型不构成中断（下一个指名请求由 gateway 自动加载，冷启动约 6 s），gateway 整体不可达时 memoryd 存活并静默回退 FTS；重跑该单元把参数恢复成钉死取值 | 已验证（0.1.17，2026-09-22 K3：缺 gateway / 未知模型均退出 0；unload 0.33s 且 `bibit-embed` 不受影响；auto-load 6.3s；provisioner 端到端 parity 1.000000，RSS 4.98GB→1.78GB） |
+| VEC-10 | Provisioning 单元（退出码契约） | 跑 `packaging/bianbu-agent-memory-embedding-provision` 的四类结局：正常、无 gateway 单元、临时不可用、永久失败；`--check` 只读；`POST /v1/embed/models/unload` 卸载模型后跑查询；重跑该单元 | 正常 → 退出 0；临时（连接/超时/408/429/5xx、30 s 就绪窗口内未就绪、下载预算用尽）→ 75；永久（模型清单/目标 id 不合契约、load 失败、金样失败、金样文件不可用）→ 1；只有在默认 endpoint 上**确认本机没有 `spacemit-ai-gateway.service`** 才 → 77。`--check` 可达退 0（只报状态，不代表已就绪）、不可达退 75、列表不合法退 1。unit 侧：0/77 → `active (exited)`，1 → `failed` 且不自动重试，75 → 60 s 后自动重启并受 3 次/3 小时限流。卸载模型不构成中断（下一个指名请求自动加载，冷启动约 6 s） | 本地静态：`tests/test_embedding_provision.py` 覆盖四类退出码与各轮询预算（测试由主代理补齐）；K3 现场需执行。历史（0.1.17，2026-09-22 K3，旧 unit 形态）：缺 gateway / 未知模型均退出 0；unload 0.33 s 且 `bibit-embed` 不受影响；auto-load 6.3 s；端到端 parity 1.000000，RSS 4.98 GB→1.78 GB |
 
 Rust 单元/集成测试覆盖：int8 量化余弦精度（Δ≤0.01）、RRF 双证据优先与 tie-break、
 HTTP 客户端解析/重组/错误映射/超时、命名空间隔离、stale 排除与后台补齐、

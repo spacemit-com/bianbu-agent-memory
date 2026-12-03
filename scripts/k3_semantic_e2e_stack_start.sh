@@ -7,7 +7,8 @@
 # registration was not found`），而 VEC-09 的 A/B 断言要的正是这条直连通道。
 #
 # 0.1.120 起 Runtime 包自带 bianbu.memory 插件（装在
-# /usr/share/bianbu-agent-runtime/plugins/），因此这里不需要 Runtime 源码 checkout：
+# /usr/share/bianbu-agent-runtime/agents/<expert>/plugins/），因此这里不需要 Runtime
+# 源码 checkout：
 # 装好的 venv + 一份开发配置就够。守护进程用 --development-identity 启动，按
 # SO_PEERCRED 信任同 uid 的客户端，不需要注册表参与判权。
 #

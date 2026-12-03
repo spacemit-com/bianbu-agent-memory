@@ -11,12 +11,15 @@ The HTTP endpoint authenticates nobody: any peer that can reach it can read,
 export or erase the local memory store.  It therefore binds loopback only.
 Remote development must tunnel to the device
 (``ssh -L 5168:127.0.0.1:5168 <device>``) instead of widening ``--host``.
+The read-only ``system.model_status`` operation additionally checks the peer
+address per request, so a widened bind cannot serve it to a non-loopback client.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import os
 import secrets
@@ -42,6 +45,8 @@ MAX_BODY_BYTES = 128 * 1024
 MAX_IMPORT_BODY_BYTES = 4 * 1024 * 1024
 DEFAULT_REGISTRY = "/run/bianbu/agent-runtime/memory-registry"
 DEFAULT_SECRET_FILE = "/etc/bianbu-agent-memory/adapter-confirmation.secret"
+# Older BiBit clients may still send the backup fields removed from memoryd.
+RETIRED_BACKUP_KEYS = frozenset({"cloud_backup_enabled", "backup_frequency", "backup_scopes", "max_backup_bytes"})
 ALLOWED_OPERATIONS = frozenset(
     {
         "privacy.settings.get",
@@ -50,6 +55,9 @@ ALLOWED_OPERATIONS = frozenset(
         "privacy.clear_all",
         "privacy.export_data",
         "privacy.import_data",
+        # Read-only model bindings for the settings page. Configuration only:
+        # no Gateway call, no model load, no inference, no address/credential.
+        "system.model_status",
     }
 )
 CAPABILITIES = [
@@ -130,6 +138,22 @@ def _confirmation_token(secret: bytes, method: str, ttl_seconds: int = 60) -> st
     return f"v1:{expiry}:{nonce}:{signature}"
 
 
+def _is_loopback_address(host: str) -> bool:
+    """Whether a connected peer address is a loopback address.
+
+    The adapter authenticates nobody, so the read-only status operation is
+    limited by peer address rather than by a credential. IPv4-mapped IPv6
+    peers (``::ffff:127.0.0.1``) count as the IPv4 address they map to.
+    """
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return address.is_loopback
+
+
 def _error_code(error: Exception) -> str:
     context = getattr(error, "context", None)
     code = str(getattr(context, "code", "ServerUnavailable"))
@@ -152,10 +176,13 @@ class AdapterState:
     def invoke(self, operation: str, params: dict[str, Any]) -> Any:
         if operation not in ALLOWED_OPERATIONS:
             raise ValueError(f"operation is not exposed by the BiBit Memory adapter: {operation}")
+        if operation == "system.model_status":
+            return self.client.model_status()
         if operation == "privacy.settings.get":
             return self.client.privacy.settings()
         if operation == "privacy.settings.update":
-            return self.client.privacy.update_settings(**params)
+            settings = {key: value for key, value in params.items() if key not in RETIRED_BACKUP_KEYS}
+            return self.client.privacy.update_settings(**settings)
         if operation == "privacy.export_data":
             # Strict Memory privacy policy treats export as a sensitive data
             # boundary.  Mint a one-shot token through the same trusted local
@@ -246,6 +273,8 @@ class Handler(BaseHTTPRequestHandler):
             self._write(200, response)
         except ValueError as error:
             self._write(400, {"error": str(error)})
+        except PermissionError as error:
+            self._write(403, {"error": str(error)})
         except Exception as error:  # gateway responses must remain valid JSON
             request_id = "unknown"
             try:
@@ -269,6 +298,16 @@ class Handler(BaseHTTPRequestHandler):
         params = request.get("params") or {}
         if not isinstance(params, dict):
             raise ValueError("params must be an object")
+        # Keep the new read-only operation inside the adapter's loopback-only
+        # read boundary even when the process was started with a widened
+        # --host. The daemon capability still applies; this only makes sure the
+        # HTTP hop does not hand model bindings to a remote peer.
+        if operation == "system.model_status" and not _is_loopback_address(
+            str(self.client_address[0])
+        ):
+            raise PermissionError(
+                "system.model_status is only available to loopback clients"
+            )
         result = self.server.state.invoke(operation, params)
         return {
             "protocolVersion": PROTOCOL_VERSION,

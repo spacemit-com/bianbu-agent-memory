@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 const PRODUCT_CONFIG_SCHEMA_VERSION: u32 = 1;
+/// Version of the read-only `system.model_status` payload the settings page and
+/// the daemon agree on. Bumped only for an incompatible row change.
+const MODEL_STATUS_SCHEMA_VERSION: u32 = 1;
 const MAX_PRODUCT_CONFIG_BYTES: u64 = 64 * 1024;
 pub(crate) const DEFAULT_MAX_DATABASE_BYTES: i64 = 512 * 1024 * 1024;
 pub(crate) const DEFAULT_MIN_FREE_BYTES: i64 = 64 * 1024 * 1024;
@@ -18,6 +21,24 @@ pub(crate) const DEFAULT_MIN_FREE_BYTES: i64 = 64 * 1024 * 1024;
 /// provisioned by `bianbu-agent-memory-embedding-provision`.
 const EMBEDDING_BASE_URL: &str = "http://127.0.0.1:18790/v1/embed";
 const EMBEDDING_MODEL: &str = "qwen3-embedding-0.6b-q8_0";
+
+/// Gateway root used by the OpenAI-compatible routes: `/v1/embeddings` and
+/// `/v1/chat/completions` are served by the same process as the native
+/// `/v1/{domain}` routes, so a device that configures this form is still
+/// talking to the shipped Gateway.
+const GATEWAY_COMPAT_ROOT: &str = "http://127.0.0.1:18790/v1";
+
+/// Where the *product-default* summarizer runs: the Gateway LLM domain, the
+/// same native route Intent's `GatewayLocalModelClient` posts to
+/// (`/v1/llm/chat/completions`). `request_model_summary` appends
+/// `/chat/completions` to this base. Only an explicitly enabled summary that
+/// keeps no explicit endpoint of its own resolves here; shipped defaults stay
+/// disabled and every explicit/legacy section is left untouched.
+const SUMMARY_BASE_URL: &str = "http://127.0.0.1:18790/v1/llm";
+/// Summarizer model id shared with Intent's default. The Gateway registers it
+/// (`configs/base.yaml`) and docs/SUMMARY_MODEL_K3.md measured it as the best
+/// fact-retaining summarizer on K3, ahead of the Qwen candidates.
+const SUMMARY_MODEL: &str = "glm-edge-1.5b-chat-q4_0";
 
 /// What 0.1.9 through 0.1.16 shipped, and therefore what they persisted into
 /// `memory.config.json` the first time a device saved its settings. Both halves
@@ -147,8 +168,70 @@ impl Default for SummaryModelConfig {
             max_output_tokens: 512,
             cpu_threads: 4,
             ram_budget_mb: 4_096,
-            max_latency_ms: 15_000,
+            max_latency_ms: 45_000,
         }
+    }
+}
+
+impl SummaryModelConfig {
+    /// Endpoint and model id a summary request really uses.
+    ///
+    /// Explicit values always win and are never rewritten, so a device pointed
+    /// at its own server (or at the 0.1.9-0.1.16 endpoint) keeps it. When a
+    /// device explicitly enables the summarizer but leaves *both* fields empty,
+    /// the product default is the on-device Gateway LLM domain. A
+    /// half-configured section (`base_url` without `model`, or the reverse) is
+    /// rejected by `validate_summary_model` and resolves to `None` here as
+    /// well, so callers degrade to the rules summary instead of guessing an
+    /// endpoint. A disabled, unconfigured section resolves to `None`: the
+    /// product default applies only to an explicit `enabled: true`.
+    pub(crate) fn resolved_binding(&self) -> Option<(&str, &str)> {
+        match (self.base_url.as_deref(), self.model.as_deref()) {
+            (Some(base_url), Some(model)) => Some((base_url, model)),
+            (None, None) if self.enabled => Some((SUMMARY_BASE_URL, SUMMARY_MODEL)),
+            _ => None,
+        }
+    }
+}
+
+/// The two model purposes Memory reports. The domain is fixed per purpose:
+/// recall is the Embed domain, summary is the LLM domain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModelDomain {
+    Embed,
+    Llm,
+}
+
+/// Whether `base_url` is the shipped on-device Gateway endpoint for `domain`.
+///
+/// Gateway identity is the **address plus API path**, never the model id: a
+/// device pointed at its own server with the same model name stays `external`,
+/// and so does a Gateway address with a wrong path. The comparison is exact
+/// after trimming trailing `/`; `localhost`, `127.0.0.2`, another port,
+/// userinfo, a query string or a path suffix are not the shipped endpoint.
+/// Failing closed to `external` only costs the settings page its Gateway merge;
+/// it never upgrades a foreign endpoint to trusted.
+fn is_gateway_endpoint(base_url: &str, domain: ModelDomain) -> bool {
+    let canonical = base_url.trim_end_matches('/');
+    let native = match domain {
+        ModelDomain::Embed => EMBEDDING_BASE_URL,
+        ModelDomain::Llm => SUMMARY_BASE_URL,
+    };
+    canonical == native || canonical == GATEWAY_COMPAT_ROOT
+}
+
+/// `gateway` / `external` / `unconfigured` for one purpose, from configuration
+/// only. No request is made, so this cannot tell whether the Gateway is up or
+/// the model is loaded; it only says where a configured binding points.
+fn model_provider(
+    base_url: Option<&str>,
+    model: Option<&str>,
+    domain: ModelDomain,
+) -> &'static str {
+    match (base_url, model) {
+        (Some(base_url), Some(_)) if is_gateway_endpoint(base_url, domain) => "gateway",
+        (Some(_), Some(_)) => "external",
+        _ => "unconfigured",
     }
 }
 
@@ -352,6 +435,61 @@ impl Store {
             "model":config.embedding.model,
             "dims":config.embedding.dims,
             "config_file_matches":persisted_matches
+        }))
+    }
+
+    /// Read-only model bindings behind `system.model_status`.
+    ///
+    /// This reads the product config and nothing else: it never contacts the
+    /// Gateway, loads a model or runs inference, and it returns no address,
+    /// credential or memory content. Both native Memory purposes are always
+    /// present, so the settings page gets a stable two-row contract even when
+    /// nothing is configured. `enabled` follows the real inference path: a
+    /// purpose is enabled only when the product master switch
+    /// (`memory_enabled`) is on *and* that purpose's own section is enabled.
+    /// The D+ sidecar keeps its own Gateway embedding default
+    /// (`sdk/python/.../dplus.py`) and is deliberately not reported here: v1
+    /// describes what this daemon itself will use for recall and summary, not
+    /// what another process may be configured to do.
+    pub(crate) fn model_status(&self) -> ServiceResult<Value> {
+        let config = self.product_config()?;
+        let embedding = &config.embedding;
+        // A binding is a complete (endpoint, model) pair. A half-configured
+        // section never reaches a request and is reported as unconfigured
+        // rather than as a model that is "configured but broken".
+        let embedding_binding = match (embedding.base_url.as_deref(), embedding.model.as_deref()) {
+            (Some(base_url), Some(model)) => Some((base_url, model)),
+            _ => None,
+        };
+        let summary_binding = config.summary_model.resolved_binding();
+        // `enabled` is what the settings page shows as active, so it follows
+        // the real inference path, not just each section's own flag: every
+        // recall and summary operation is a memory-data method, which memoryd
+        // refuses while the product master switch (`memory_enabled`) is off.
+        let memory_enabled = config.memory_enabled;
+        let row = |purpose: &str,
+                   domain: &str,
+                   model_domain: ModelDomain,
+                   enabled: bool,
+                   binding: Option<(&str, &str)>| {
+            json!({
+                "purpose": purpose,
+                "domain": domain,
+                "model_id": binding.map(|(_, model)| model),
+                "enabled": enabled,
+                "provider": model_provider(
+                    binding.map(|(base_url, _)| base_url),
+                    binding.map(|(_, model)| model),
+                    model_domain,
+                ),
+            })
+        };
+        Ok(json!({
+            "schema_version": MODEL_STATUS_SCHEMA_VERSION,
+            "models": [
+                row("recall", "embed", ModelDomain::Embed, memory_enabled && embedding.enabled, embedding_binding),
+                row("summary", "llm", ModelDomain::Llm, memory_enabled && config.summary_model.enabled, summary_binding),
+            ]
         }))
     }
 
@@ -714,9 +852,13 @@ fn validate_summary_model(config: &SummaryModelConfig) -> ServiceResult<()> {
             "credential_env is required for the selected auth mode",
         ));
     }
-    if config.enabled && (config.base_url.is_none() || config.model.is_none()) {
+    // An explicitly enabled summary may either name its own endpoint (both
+    // fields) or keep the product default (neither field, see
+    // `resolved_binding`). A partial section stays an error: guessing the
+    // missing half would turn a typo into traffic to an unintended server.
+    if config.enabled && config.base_url.is_some() != config.model.is_some() {
         return Err(ServiceError::invalid(
-            "enabled summary model requires base_url and model",
+            "enabled summary model requires both base_url and model, or neither for the product default",
         ));
     }
     if !(1_024..=131_072).contains(&config.max_context_tokens)
@@ -812,13 +954,136 @@ mod tests {
     }
 
     #[test]
-    fn enabled_model_requires_endpoint_and_model() {
+    fn enabled_model_accepts_the_product_default_but_rejects_a_partial_config() {
         let mut config = ProductConfig::default();
         config.summary_model.enabled = true;
-        assert!(validate_config(&config).is_err());
+        // Both absent is the product default (Gateway LLM), not a partial
+        // config, so it validates.
+        assert!(validate_config(&config).is_ok());
+        // Exactly one half present is still an error: the daemon must not
+        // guess the endpoint or model.
         config.summary_model.base_url = Some("http://127.0.0.1:8080/v1".to_owned());
+        assert!(validate_config(&config).is_err());
         config.summary_model.model = Some("qwen2.5-1.5b-instruct".to_owned());
         assert!(validate_config(&config).is_ok());
+        // A disabled, half-configured section was already tolerated by the
+        // previous validator; keep it that way instead of tightening a
+        // boundary this change does not own.
+        config.summary_model.enabled = false;
+        config.summary_model.model = None;
+        assert!(validate_config(&config).is_ok());
+    }
+
+    #[test]
+    fn summary_product_default_is_the_gateway_llm_route_shared_with_intent() {
+        // Disabled is the shipped default and resolves to nothing: the product
+        // default applies only to an explicit `enabled: true`.
+        let mut config = ProductConfig::default();
+        assert!(!config.summary_model.enabled);
+        assert_eq!(config.summary_model.resolved_binding(), None);
+        config.summary_model.enabled = true;
+        assert_eq!(
+            config.summary_model.resolved_binding(),
+            Some((SUMMARY_BASE_URL, SUMMARY_MODEL))
+        );
+        // The route is the native Gateway LLM domain Intent posts to, and the
+        // model id is Intent's default (and the K3-measured summarizer).
+        assert_eq!(SUMMARY_BASE_URL, "http://127.0.0.1:18790/v1/llm");
+        assert_eq!(SUMMARY_MODEL, "glm-edge-1.5b-chat-q4_0");
+        // Explicit legacy/custom values are returned verbatim, never rewritten.
+        config.summary_model.base_url = Some("http://127.0.0.1:18801/v1".to_owned());
+        config.summary_model.model = Some("qwen2.5-1.5b-instruct".to_owned());
+        assert_eq!(
+            config.summary_model.resolved_binding(),
+            Some(("http://127.0.0.1:18801/v1", "qwen2.5-1.5b-instruct"))
+        );
+    }
+
+    #[test]
+    fn gateway_provider_requires_the_shipped_address_and_path_not_a_model_name() {
+        assert!(is_gateway_endpoint(
+            "http://127.0.0.1:18790/v1/embed",
+            ModelDomain::Embed
+        ));
+        assert!(is_gateway_endpoint(
+            "http://127.0.0.1:18790/v1/embed/",
+            ModelDomain::Embed
+        ));
+        assert!(is_gateway_endpoint(
+            "http://127.0.0.1:18790/v1",
+            ModelDomain::Embed
+        ));
+        assert!(is_gateway_endpoint(
+            "http://127.0.0.1:18790/v1/llm",
+            ModelDomain::Llm
+        ));
+        assert!(is_gateway_endpoint(
+            "http://127.0.0.1:18790/v1/llm/",
+            ModelDomain::Llm
+        ));
+        assert!(is_gateway_endpoint(
+            "http://127.0.0.1:18790/v1",
+            ModelDomain::Llm
+        ));
+        // Wrong domain path, a path suffix, no path, a query string, another
+        // host name spelling or another port are not the shipped endpoint.
+        assert!(!is_gateway_endpoint(
+            "http://127.0.0.1:18790/v1/llm",
+            ModelDomain::Embed
+        ));
+        assert!(!is_gateway_endpoint(
+            "http://127.0.0.1:18790/v1/embed",
+            ModelDomain::Llm
+        ));
+        assert!(!is_gateway_endpoint(
+            "http://127.0.0.1:18790/v1/embed/extra",
+            ModelDomain::Embed
+        ));
+        assert!(!is_gateway_endpoint(
+            "http://127.0.0.1:18790",
+            ModelDomain::Embed
+        ));
+        assert!(!is_gateway_endpoint(
+            "http://127.0.0.1:18790/v1/embed?x=1",
+            ModelDomain::Embed
+        ));
+        assert!(!is_gateway_endpoint(
+            "http://localhost:18790/v1/embed",
+            ModelDomain::Embed
+        ));
+        assert!(!is_gateway_endpoint(
+            "http://127.0.0.2:18790/v1/embed",
+            ModelDomain::Embed
+        ));
+        assert!(!is_gateway_endpoint(
+            "http://127.0.0.1:18791/v1/embed",
+            ModelDomain::Embed
+        ));
+        assert!(!is_gateway_endpoint(
+            "https://127.0.0.1:18790/v1/embed",
+            ModelDomain::Embed
+        ));
+        // The model id alone must never make an endpoint look like the Gateway.
+        assert_eq!(
+            model_provider(
+                Some("http://127.0.0.1:8080/v1"),
+                Some("qwen3-embedding-0.6b-q8_0"),
+                ModelDomain::Embed
+            ),
+            "external"
+        );
+        assert_eq!(
+            model_provider(
+                Some("http://127.0.0.1:18790/v1/embed"),
+                Some("qwen3-embedding-0.6b-q8_0"),
+                ModelDomain::Embed
+            ),
+            "gateway"
+        );
+        assert_eq!(
+            model_provider(None, None, ModelDomain::Embed),
+            "unconfigured"
+        );
     }
 
     #[test]

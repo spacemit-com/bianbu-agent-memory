@@ -20,13 +20,22 @@ override_dh_auto_test:
 	# explicit `DEB_BUILD_OPTIONS= dpkg-buildpackage` or a manual rules run
 	# deterministic instead of coupling it to the host.
 	AGENT_MEMORY_EMBEDDING_DISABLED=1 cargo test --workspace --locked
+	python3 -B -m unittest discover -s tests -p "test_embedding_*.py"
 	debian/tests/validate-package-metadata.sh
+
+override_dh_installsystemd:
+	dh_installsystemd -pbianbu-agent-memoryd bianbu-agent-memoryd.service bianbu-agent-memory-embedding-probe.timer
+	dh_installsystemd -pbianbu-agent-memoryd --no-scripts bianbu-agent-memory-embedding-probe.service bianbu-agent-memory-embedding-provision.service
+	dh_installsystemd -pbianbu-agent-memory
 
 override_dh_auto_install:
 	chmod 0755 debian/bianbu-agent-memory.postinst
 	chmod 0755 packaging/bianbu-agent-memory-adapter
 	install -D -m 0755 target/release/bianbu-agent-memoryd debian/bianbu-agent-memoryd/usr/libexec/bianbu-agent-memoryd
 	install -D -m 0644 packaging/bianbu-agent-memoryd.service debian/bianbu-agent-memoryd/lib/systemd/system/bianbu-agent-memoryd.service
+	install -D -m 0644 packaging/bianbu-agent-memory-embedding-probe.timer debian/bianbu-agent-memoryd/lib/systemd/system/bianbu-agent-memory-embedding-probe.timer
+	install -D -m 0644 packaging/bianbu-agent-memory-embedding-probe.service debian/bianbu-agent-memoryd/lib/systemd/system/bianbu-agent-memory-embedding-probe.service
+	install -D -m 0755 packaging/bianbu-agent-memory-embedding-probe debian/bianbu-agent-memoryd/usr/libexec/bianbu-agent-memory-embedding-probe
 	install -D -m 0644 packaging/bianbu-agent-memory-embedding-provision.service debian/bianbu-agent-memoryd/lib/systemd/system/bianbu-agent-memory-embedding-provision.service
 	install -D -m 0755 packaging/bianbu-agent-memory-embedding-provision debian/bianbu-agent-memoryd/usr/libexec/bianbu-agent-memory-embedding-provision
 	install -D -m 0644 tests/data/embedding_parity_golden.json debian/bianbu-agent-memoryd/usr/share/bianbu-agent-memoryd/embedding_parity_golden.json

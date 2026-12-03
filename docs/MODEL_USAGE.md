@@ -199,19 +199,26 @@ export BIANBU_MEMORY_DPLUS_INFER_MODE=rules
 ### 5.3 Embedding 服务
 
 Embedding 由 spacemit-ai-gateway 的 Embed 域统一提供，Memory 不再自带推理
-unit 与模型下载脚本。装包会 enable 并后台触发一次 provisioner（下载 →
-加载 → 金样自检）：
+unit 与模型下载脚本。装包会 enable 并在后台触发一次 provisioner（下载 →
+加载 → 金样自检）；单元是 `Type=exec`，`dpkg -i` 不会等模型：
 
 ```bash
-# 自动：装包即后台触发；gateway 不在时记一行日志并以 0 退出
+# 手工重跑（unit 已是 active (exited) 时 start 是空操作，必须用 restart）
 sudo systemctl restart bianbu-agent-memory-embedding-provision.service
 
-# 只查状态、不做变更
+# 退出码：0=已就绪；75=临时失败（60 s 后自动重试）；1=永久失败（不自动重试）；
+# 77=本机没有 gateway 单元（视为成功，语义检索降级为词法）
+systemctl show -p ExecMainStatus bianbu-agent-memory-embedding-provision.service
+journalctl -u bianbu-agent-memory-embedding-provision.service -n 20 --no-pager
+
+# 只查 gateway 侧状态、不做变更；退出 0 只代表 gateway 答了，不代表模型已就绪
 sudo /usr/libexec/bianbu-agent-memory-embedding-provision --check
 
 # 直接看 gateway 侧的模型清单与状态
 curl -sS http://127.0.0.1:18790/v1/embed/models
 ```
+
+失败分类与恢复步骤见 `docs/GATEWAY_EMBEDDING_INTEGRATION.md` §11.4。
 
 memoryd 原生语义检索（非 D+ 引擎路径）通过 `settings.update` 启用：
 

@@ -113,11 +113,59 @@ The `summary_model` structure is:
 }
 ```
 
-When enabled, a trusted `http://` `base_url` and a `model` are required. Authentication
-must be `none`, `bearer_env`, or `api_key_env`; `credential_env` stores only the
-environment-variable name, never the token itself. If the configured summary model
-fails, keep the rule-based summary and the raw L1 events, and return the degradation
-reason. Never report the failure as success.
+Disabled by default (`enabled: false`, with `base_url` and `model` both `null`). An
+explicitly enabled summary has two binding forms:
+
+- **Product default**: `enabled: true` with `base_url` and `model` left empty. The
+  summary runs on the on-device spacemit-ai-gateway LLM domain
+  (`http://127.0.0.1:18790/v1/llm`, the native `/v1/llm/chat/completions` route) with
+  `glm-edge-1.5b-chat-q4_0` -- Intent's default model and the K3-measured best
+  fact-retaining summarizer. The default is resolved at runtime and is never written
+  back to the config file, so the file still shows that the device chose the default.
+- **Explicit endpoint**: `base_url` and `model` must be supplied together. Only one of
+  the two is a partial configuration and is rejected (`InvalidArgument`); the daemon
+  never guesses the missing half.
+
+Explicit legacy or custom `base_url`/`model` values are kept verbatim and are never
+rewritten or switched to another model id. Authentication must be `none`,
+`bearer_env`, or `api_key_env`; `credential_env` stores only the environment-variable
+name, never the token itself. New configurations default to `max_latency_ms: 45000`;
+values already saved explicitly stay unchanged. Automatic summaries commit the rules
+result before acknowledging the event, then attempt model refinement on a bounded
+background queue. Model failures or a full queue leave the rules summary and raw L1
+events intact. An explicit synchronous summary request still waits for the model
+and returns a degradation reason on failure.
+
+### 4.1 Model bindings: `system.model_status`
+
+The settings page's local-models panel calls this read-only operation through
+`service:memory` (SDK: `client.model_status()`). It is checked against the existing
+`memory.privacy.read` capability and reads product configuration only: it never
+contacts the Gateway, loads a model or runs inference, and it returns no address,
+credential or memory content.
+
+```json
+{
+  "schema_version": 1,
+  "models": [
+    {"purpose": "recall", "domain": "embed", "model_id": "qwen3-embedding-0.6b-q8_0", "enabled": true, "provider": "gateway"},
+    {"purpose": "summary", "domain": "llm", "model_id": null, "enabled": false, "provider": "unconfigured"}
+  ]
+}
+```
+
+- Both rows are always present (`recall`/`embed` and `summary`/`llm`); `model_id` is
+  `null` when that purpose has no complete binding.
+- `enabled` follows the real inference path: when the product master switch
+  (`memory_enabled`) is off, both purposes report `false`, because recall and summary
+  are memory-data operations the privacy gate refuses.
+- `provider` is derived from configuration only. It is `gateway` only for the shipped
+  address `http://127.0.0.1:18790` **and** a correct API path (`/v1/embed`, `/v1/llm`,
+  or the same process's compatible `/v1` root). The same model id on another address,
+  port or path stays `external`; an incomplete binding is `unconfigured`.
+- v1 reports only memoryd's own two native purposes. The D+ sidecar keeps its own
+  Gateway embedding default (`BIANBU_MEMORY_DPLUS_EMBEDDER_*`); this operation neither
+  reports it nor reads its environment to guess its actual state.
 
 ## 5. Semantic-search Embedding configuration
 

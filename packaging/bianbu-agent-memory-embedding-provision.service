@@ -1,26 +1,26 @@
 [Unit]
 Description=Provision the Bianbu Agent Memory embedding model via spacemit-ai-gateway
 Documentation=file:///usr/share/doc/bianbu-agent-memoryd/GATEWAY_EMBEDDING_INTEGRATION.md
-# Soft dependency in both directions.  The gateway is a separate package, and
-# Memory degrades to lexical search when it is absent or has no embedding model,
-# so this unit must never gate the boot.  Ordering only makes the common case
-# (gateway installed and starting at boot) succeed on the first attempt.
-Wants=spacemit-ai-gateway.service
-After=spacemit-ai-gateway.service
+# The separate readiness timer gates starts and limits mutation retries.
+StartLimitIntervalSec=0
 
 [Service]
-Type=oneshot
+# Type=exec, not oneshot: the start job completes at exec, so the dpkg postinst
+# never waits for the ~640 MiB download or the model load, while
+# RuntimeMaxSec= can bound the full background task.
+Type=exec
 RemainAfterExit=yes
-# The provisioner only speaks HTTP to the Gateway's loopback Embed domain, which
-# spawns the inference process under the Gateway's own user.  Running as this
-# package's own service account keeps the unit self-contained: unlike the
-# platform 'bianbu' account, the user exists even while an image is built.
+# Only talks HTTP to the Gateway's loopback Embed domain; this account exists in
+# an image-build chroot, unlike the platform 'bianbu' user.
 User=bianbu-memory
 Group=bianbu-agent
-ExecStart=/usr/libexec/bianbu-agent-memory-embedding-provision
-# A first install moves a ~640 MiB GGUF through the Gateway's downloader; allow
-# it to finish.  The bound is what keeps a stalled mirror from pinning the unit.
-TimeoutStartSec=15min
+ExecStart=/usr/libexec/bianbu-agent-memory-embedding-provision --managed
+# Type=exec ends the start phase at exec; this bounds only the exec itself.
+TimeoutStartSec=30s
+# 1800 s download + 3 s readiness + 120 s unload + 180 s load + 300 s golden
+# probe = 2430 s.  Hitting this is a failure, not a retry.
+RuntimeMaxSec=45min
+Restart=no
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
@@ -30,6 +30,5 @@ ProtectControlGroups=true
 RestrictSUIDSGID=true
 LockPersonality=true
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-
-[Install]
-WantedBy=multi-user.target
+IPAddressDeny=any
+IPAddressAllow=localhost

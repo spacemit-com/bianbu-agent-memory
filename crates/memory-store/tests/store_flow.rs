@@ -1563,6 +1563,7 @@ fn lexical_backfill_upgrades_legacy_namespaces_behind_the_fallback() {
     let database = directory.path().join("memory.db");
     let store = Store::open(&database).unwrap();
     let owner = identity();
+    disable_embedding_for_lexical_test(&store, &owner);
     let terminal = put_memory(
         &store,
         &owner,
@@ -3535,6 +3536,263 @@ fn health_reports_the_effective_embedding_endpoint_and_startup_persists_it() {
     assert_eq!(on_disk["embedding"]["model"], "qwen3-embedding-0.6b-q8_0");
 }
 
+/// The settings page contract for `system.model_status`: two fixed rows, no
+/// address/credential/data, and no Gateway traffic. Nothing is listening on the
+/// shipped Gateway port in this test, so a passing call also proves the daemon
+/// answers from configuration instead of probing the network.
+#[test]
+fn model_status_reports_the_two_native_bindings_without_addresses() {
+    let directory = TempDir::new().unwrap();
+    let store = Store::open(directory.path().join("memory.db")).unwrap();
+    let owner = identity();
+    let status = store
+        .handle(
+            &owner,
+            &request("system.model_status", json!({}), "model-status-default"),
+            false,
+        )
+        .unwrap();
+    assert_eq!(status["schema_version"], 1);
+    let models = status["models"].as_array().unwrap();
+    assert_eq!(models.len(), 2);
+    // Recall: the shipped Gateway Embed binding. `enabled` follows the
+    // AGENT_MEMORY_EMBEDDING_DISABLED escape hatch, so only assert its type.
+    assert_eq!(models[0]["purpose"], "recall");
+    assert_eq!(models[0]["domain"], "embed");
+    assert_eq!(models[0]["model_id"], "qwen3-embedding-0.6b-q8_0");
+    assert!(models[0]["enabled"].is_boolean());
+    assert_eq!(models[0]["provider"], "gateway");
+    // Summary stays off by default and is not silently bound to the Gateway.
+    assert_eq!(
+        models[1],
+        json!({
+            "purpose":"summary","domain":"llm",
+            "model_id":Value::Null,"enabled":false,"provider":"unconfigured"
+        })
+    );
+    // Only the binding fields travel: no endpoint, credential or memory text.
+    let serialized = status.to_string();
+    assert!(!serialized.contains("127.0.0.1"));
+    assert!(!serialized.contains("http://"));
+    assert!(!serialized.contains("base_url"));
+    assert!(!serialized.contains("credential"));
+}
+
+/// An explicitly enabled summary that chooses the product-default binding
+/// (no explicit endpoint) resolves to the Gateway LLM route Intent uses, and
+/// the settings write must not invent an endpoint in the persisted file.
+#[test]
+fn model_status_reports_the_product_default_summary_without_rewriting_config() {
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("memory.db");
+    let store = Store::open(&database).unwrap();
+    let owner = identity();
+    store
+        .handle(
+            &owner,
+            &request(
+                "privacy.settings.update",
+                json!({"summary_model":{"enabled":true,"auth":"none"}}),
+                "enable-summary-default",
+            ),
+            false,
+        )
+        .unwrap();
+
+    let status = store
+        .handle(
+            &owner,
+            &request("system.model_status", json!({}), "model-status-summary"),
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        status["models"][1],
+        json!({
+            "purpose":"summary","domain":"llm",
+            "model_id":"glm-edge-1.5b-chat-q4_0","enabled":true,"provider":"gateway"
+        })
+    );
+
+    // The default lives in the resolver, not in the file: the persisted
+    // section keeps exactly what was written, so a later operator can still
+    // see that this device chose the product default.
+    let config_path = database.with_extension("config.json");
+    let on_disk: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(on_disk["summary_model"]["enabled"], true);
+    assert_eq!(on_disk["summary_model"]["base_url"], Value::Null);
+    assert_eq!(on_disk["summary_model"]["model"], Value::Null);
+}
+
+/// Explicit and custom bindings are reported verbatim and are never upgraded
+/// to `gateway` just because the model id matches the Gateway's.
+#[test]
+fn model_status_keeps_explicit_custom_bindings_and_is_not_fooled_by_model_names() {
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("memory.db");
+    let store = Store::open(&database).unwrap();
+    let owner = identity();
+    store
+        .handle(
+            &owner,
+            &request(
+                "privacy.settings.update",
+                json!({"summary_model":{
+                    "enabled":true,
+                    "base_url":"http://127.0.0.1:8080/v1",
+                    "model":"glm-edge-1.5b-chat-q4_0"
+                }}),
+                "custom-summary",
+            ),
+            false,
+        )
+        .unwrap();
+    store
+        .handle(
+            &owner,
+            &request(
+                "privacy.settings.update",
+                json!({"embedding":{
+                    "base_url":"http://127.0.0.1:8080/v1",
+                    "model":"qwen3-embedding-0.6b-q8_0"
+                }}),
+                "custom-embedding",
+            ),
+            false,
+        )
+        .unwrap();
+
+    let status = store
+        .handle(
+            &owner,
+            &request("system.model_status", json!({}), "model-status-custom"),
+            false,
+        )
+        .unwrap();
+    // The Gateway's model ids on a non-Gateway endpoint stay external.
+    assert_eq!(status["models"][0]["provider"], "external");
+    assert_eq!(status["models"][0]["model_id"], "qwen3-embedding-0.6b-q8_0");
+    assert_eq!(status["models"][1]["provider"], "external");
+    assert_eq!(status["models"][1]["model_id"], "glm-edge-1.5b-chat-q4_0");
+
+    // A Gateway address with the wrong API path is external too.
+    store
+        .handle(
+            &owner,
+            &request(
+                "privacy.settings.update",
+                json!({"summary_model":{
+                    "enabled":true,
+                    "base_url":"http://127.0.0.1:18790/v1/chat",
+                    "model":"glm-edge-1.5b-chat-q4_0"
+                }}),
+                "wrong-path-summary",
+            ),
+            false,
+        )
+        .unwrap();
+    let status = store
+        .handle(
+            &owner,
+            &request("system.model_status", json!({}), "model-status-wrong-path"),
+            false,
+        )
+        .unwrap();
+    assert_eq!(status["models"][1]["provider"], "external");
+
+    // The custom values survive the write unchanged.
+    let config_path = database.with_extension("config.json");
+    let on_disk: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(
+        on_disk["summary_model"]["base_url"],
+        "http://127.0.0.1:18790/v1/chat"
+    );
+    assert_eq!(on_disk["summary_model"]["model"], "glm-edge-1.5b-chat-q4_0");
+}
+
+/// A half-configured summary is still rejected; the product default must not
+/// turn a typo into traffic to a guessed endpoint.
+#[test]
+fn model_status_rejects_a_partial_summary_binding() {
+    let directory = TempDir::new().unwrap();
+    let store = Store::open(directory.path().join("memory.db")).unwrap();
+    let owner = identity();
+    let base_only = store
+        .handle(
+            &owner,
+            &request(
+                "privacy.settings.update",
+                json!({"summary_model":{"enabled":true,"base_url":"http://127.0.0.1:8080/v1"}}),
+                "partial-summary-base",
+            ),
+            false,
+        )
+        .unwrap_err();
+    assert_eq!(base_only.code, "InvalidArgument");
+    let model_only = store
+        .handle(
+            &owner,
+            &request(
+                "privacy.settings.update",
+                json!({"summary_model":{"enabled":true,"model":"glm-edge-1.5b-chat-q4_0"}}),
+                "partial-summary-model",
+            ),
+            false,
+        )
+        .unwrap_err();
+    assert_eq!(model_only.code, "InvalidArgument");
+}
+
+/// `system.model_status` is a configuration read behind the existing
+/// `memory.privacy.read` capability, not a memory-data read: it keeps answering
+/// while the privacy gate has memory switched off. `enabled`, however, follows
+/// the real inference path, so both purposes report false there.
+#[test]
+fn model_status_requires_privacy_read_and_follows_the_memory_master_switch() {
+    let directory = TempDir::new().unwrap();
+    let store = Store::open(directory.path().join("memory.db")).unwrap();
+    let mut denied = identity();
+    denied.capabilities.remove(capability::PRIVACY_READ);
+    let error = store
+        .handle(
+            &denied,
+            &request("system.model_status", json!({}), "model-status-denied"),
+            false,
+        )
+        .unwrap_err();
+    assert_eq!(error.code, "PermissionDenied");
+
+    let owner = identity();
+    store
+        .handle(
+            &owner,
+            &request(
+                "privacy.settings.update",
+                json!({"memory_enabled":false}),
+                "memory-off",
+            ),
+            false,
+        )
+        .unwrap();
+    let status = store
+        .handle(
+            &owner,
+            &request("system.model_status", json!({}), "model-status-memory-off"),
+            false,
+        )
+        .unwrap();
+    assert_eq!(status["schema_version"], 1);
+    let models = status["models"].as_array().unwrap();
+    assert_eq!(models.len(), 2);
+    for row in models {
+        assert_eq!(row["enabled"], false, "row: {row}");
+    }
+    // The binding itself is still reported: the master switch blocks the
+    // inference path, it does not erase the configured binding.
+    assert_eq!(models[0]["model_id"], "qwen3-embedding-0.6b-q8_0");
+    assert_eq!(models[0]["provider"], "gateway");
+}
+
 /// Operators audit a device with `bianbu-agent-memoryd --report-namespaces`
 /// because every identity-scoped protocol method hides namespaces nobody
 /// registers any more. The report has to name them, count their rows, and list
@@ -4736,6 +4994,82 @@ fn append_summary_provenance_turns(
                 )
                 .unwrap();
         }
+    }
+}
+
+#[test]
+fn automatic_model_summary_does_not_block_event_acknowledgement() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (model_started, started) = mpsc::channel();
+    let (allow_response, response_allowed) = mpsc::channel();
+    let model = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reader = BufReader::new(&mut socket);
+        let mut size = None;
+        loop {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.strip_prefix("Content-Length: ") {
+                size = Some(value.trim().parse::<usize>().unwrap());
+            }
+        }
+        reader.read_exact(&mut vec![0; size.unwrap()]).unwrap();
+        model_started.send(()).unwrap();
+        response_allowed.recv_timeout(Duration::from_secs(5)).unwrap();
+        let body = json!({"choices":[{"message":{"content":"{\"current_status\":\"Validated model summary\"}"}}]}).to_string();
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+    });
+
+    let directory = TempDir::new().unwrap();
+    let store = Store::open(directory.path().join("memory.db")).unwrap();
+    let owner = identity();
+    store.handle(&owner, &request("privacy.settings.update", json!({
+        "summary_interval_turns": 5,
+        "summary_model": {"enabled": true, "model": "qa-summary", "base_url": endpoint, "max_latency_ms": 5000},
+    }), "async-summary-settings"), false).unwrap();
+    let (append_finished, finished) = mpsc::channel();
+    let writer = {
+        let store = store.clone();
+        let owner = owner.clone();
+        thread::spawn(move || {
+            append_summary_provenance_turns(&store, &owner, "async-summary", "async-summary");
+            append_finished.send(()).unwrap();
+        })
+    };
+    started.recv_timeout(Duration::from_secs(5)).expect("model request started");
+    finished.recv_timeout(Duration::from_secs(2)).expect("append replies while the model is held");
+    let context = || store.handle(&owner, &request("sessions.get_context", json!({
+        "session_id": "async-summary", "include_events": true, "include_summary": true, "event_limit": 20,
+    }), "async-summary-context"), false).unwrap();
+    let before = context();
+    assert_eq!(before["events"].as_array().unwrap().len(), 10);
+    assert_eq!(before["summary"]["producer"], "memoryd.rules");
+    allow_response.send(()).unwrap();
+    writer.join().unwrap();
+    model.join().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let after = context();
+        if after["summary"]["producer"] == "memoryd.model" {
+            assert_eq!(after["summary"]["revision"], 2);
+            assert_eq!(after["summary"]["model_ref"], "qa-summary");
+            assert_eq!(after["summary"]["source_event_sequence"], 10);
+            assert_eq!(after["events"].as_array().unwrap().len(), 10);
+            break;
+        }
+        assert!(Instant::now() < deadline, "model did not refine the rules summary: {after}");
+        thread::sleep(Duration::from_millis(25));
     }
 }
 
