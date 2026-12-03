@@ -23,7 +23,7 @@ def changelog(*body_lines: str) -> bytes:
     text = (
         "bianbu-agent-memory (0.0.1) unstable; urgency=medium\n\n"
         + "".join(f"  {line}\n" for line in body_lines)
-        + "\n -- qinyanli <yanli.qin@spacemit.com>  Thu, 01 Jan 2026 00:00:00 +0800\n"
+        + "\n -- Example Maintainer <maintainer@example.com>  Thu, 01 Jan 2026 00:00:00 +0800\n"
     )
     return text.encode("utf-8")
 
