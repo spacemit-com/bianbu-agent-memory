@@ -19,14 +19,14 @@
 ### 获取团队源码
 
 ```bash
-git clone https://github.com/spacemit-com/bianbu-agent-memory.git
+git clone <internal-repository-url>
 cd bianbu-agent-memory
 git switch main
 git rev-parse HEAD
 git status --porcelain
 ```
 
-上述地址需要 GitLab 访问权限及已配置的 SSH 密钥。需要固定源码版本时，可在克隆后检出指定 tag 或提交，并记录 `git rev-parse HEAD`；具体版本以所检出源码为准。
+上述地址为内部团队仓库，克隆需要 GitLab 访问权限及已配置的 SSH 密钥。需要固定源码版本时，可在克隆后检出指定 tag 或提交，并记录 `git rev-parse HEAD`；具体版本以所检出源码为准。
 
 GitHub 公开源码为 <https://github.com/spacemit-com/bianbu-agent-memory>。公开仓有独立同步历史和说明，请按照公开仓自己的 README 操作，不直接套用 GitLab 提交哈希。
 

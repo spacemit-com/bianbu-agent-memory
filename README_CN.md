@@ -89,7 +89,7 @@
 
 ## 编译安装
 
-原生 riscv64 前置条件（Rust 1.87+）、安装副作用与 Gateway provision 边界见 [BUILDING.zh-CN.md](BUILDING.zh-CN.md)。
+原生 riscv64 前置条件（Rust 1.87+）、安装副作用与 Gateway provision 边界见 [BUILDING.zh-CN.md](BUILDING.zh-CN.md)（[English](BUILDING.md)）。
 
 ### 方式一：从 Bianbu 软件源安装
 

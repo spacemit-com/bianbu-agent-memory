@@ -102,7 +102,7 @@ run it, jump to the next section.
 
 ## Build and install
 
-See [BUILDING.md](BUILDING.md) for native riscv64 build prerequisites (Rust 1.87+), installation side effects, and the scope of Gateway provisioning.
+See [BUILDING.md](BUILDING.md) ([简体中文](BUILDING.zh-CN.md)) for native riscv64 build prerequisites (Rust 1.87+), installation side effects, and the scope of Gateway provisioning.
 
 ### Option 1: install from the Bianbu repository
 
@@ -337,7 +337,9 @@ field logs.
 
 That is the tour. Now go write a memory of your own.
 
-[Contributing](CONTRIBUTING.md) | [Version correspondence](VERSIONING.md)
+## Contributing
+
+[Contributing guide](CONTRIBUTING.md) | [Version correspondence](VERSIONING.md)
 
 ## License
 

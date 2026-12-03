@@ -19,14 +19,14 @@ Do not modify main's `debian/changelog` just to align it with the release versio
 ### Get the team source
 
 ```bash
-git clone https://github.com/spacemit-com/bianbu-agent-memory.git
+git clone <internal-repository-url>
 cd bianbu-agent-memory
 git switch main
 git rev-parse HEAD
 git status --porcelain
 ```
 
-The address above requires GitLab access permission and a configured SSH key. To pin a source version, check out the specified tag or commit after cloning and record `git rev-parse HEAD`; the concrete version follows the checked-out source.
+The address above is the internal team repository; cloning it requires GitLab access permission and a configured SSH key. To pin a source version, check out the specified tag or commit after cloning and record `git rev-parse HEAD`; the concrete version follows the checked-out source.
 
 The public GitHub source is <https://github.com/spacemit-com/bianbu-agent-memory>. The public repository has its own sync history and documentation; follow its own README and do not apply the GitLab commit hashes directly.
 
